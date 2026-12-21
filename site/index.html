@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261218a">
 <link rel="alternate icon" type="image/png" href="favicon-32.png?v=20261218a">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=20261218a">
-<link rel="stylesheet" href="style.css?v=20261222c">
+<link rel="stylesheet" href="style.css?v=20261222d">
 <link rel="stylesheet" href="vendor/maplibre-gl.css?v=20261219o">
 <script>try{if(localStorage.getItem('pa_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
 </head>
@@ -380,6 +380,36 @@
   </div>
 </section>
 
+<!-- 首次使用引导：没有 layout.bin / 索引时显示 -->
+<section id="setupPanel" class="setup-panel hidden">
+  <div class="setup-head">
+    <div class="setup-icon"><svg><use href="#i-image"/></svg></div>
+    <div>
+      <p class="setup-eyebrow" data-i18n="First things first">先做这一步</p>
+      <h1 data-i18n="Welcome to TimeEcho">欢迎使用 TimeEcho</h1>
+      <p class="setup-lead" data-i18n="No album data yet. Run the Album Import Tool on this Windows server to generate thumbnails, metadata and the index. The photo wall will appear automatically when it finishes.">还没有相册数据。请在这台 Windows 服务器上运行「相册导入工具」，生成缩略图、元数据和索引。完成后照片墙会自动显示。</p>
+    </div>
+  </div>
+  <div id="setupNotice" class="setup-notice hidden"></div>
+  <div class="setup-grid">
+    <article class="setup-card setup-card-main">
+      <span class="setup-num">1</span>
+      <svg class="setup-card-ico"><use href="#i-tools"/></svg>
+      <h2 data-i18n="Build album data">生成相册数据</h2>
+      <p data-i18n="Generate thumbnails, EXIF/GPS and the index for all photos and videos in the album folder. Already processed files are skipped, so you can run it again after adding new photos.">为相册目录里的所有照片和视频生成缩略图、EXIF/GPS 和索引。已处理过的文件会自动跳过，添加新照片后可以再次运行。</p>
+      <button type="button" id="setupImportBtn" class="setup-btn primary" data-i18n="Open Album Import Tool">打开相册导入工具</button>
+    </article>
+    <article class="setup-card">
+      <span class="setup-num">2</span>
+      <svg class="setup-card-ico"><use href="#i-compress"/></svg>
+      <h2 data-i18n="Large library or big videos? Compress first">照片很多或视频很大？先压缩</h2>
+      <p data-i18n="If you have many photos or large videos, run Batch Compress & Transcode Tool first. It converts RAW/HEIC to smaller AVIF and videos to smaller .venc.mp4 files; then import the compressed files.">如果照片很多或视频体积大，先运行「批量压缩转码工具」。它会把 RAW/HEIC 转成更小的 AVIF、视频转成更小的 .venc.mp4，再导入压缩后的文件。</p>
+      <button type="button" id="setupCompressBtn" class="setup-btn" data-i18n="Open Compress Tool">打开压缩工具</button>
+    </article>
+  </div>
+  <p class="setup-foot" data-i18n="Recommended order: compress first (optional) → import → browse. Tools run on the server machine; if an admin password is set, click Admin in the top bar to log in first.">建议顺序：先压缩（可选）→ 导入 → 浏览。工具在服务端本机运行；如果设置了管理密码，请先点击顶栏「管理」登录。</p>
+</section>
+
 <section id="tagPanel" class="tag-panel hidden">
   <div class="tag-panel-head">
     <h2 data-i18n="Browse by Tag">按标签浏览</h2>
@@ -544,6 +574,6 @@
 <script src="vendor/maplibre-gl.js?v=20261219o"></script>
 <script src="vendor/pmtiles.js?v=20261219o"></script>
 <script src="i18n.js?v=20261221m"></script>
-<script src="app.js?v=20261222d"></script>
+<script src="app.js?v=20261222e"></script>
 </body>
 </html>

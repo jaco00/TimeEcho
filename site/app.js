@@ -25,6 +25,7 @@
     view: 'timeline',
     items: [],          // 按 layout.bin 顺序（时间倒序）存，数组下标 ≠ id
     byId: null,         // Map<id, item>：按真实 id 取记录，凡用 id 索引都走这里
+    noIndex: false,     // layout.bin 缺失/为空：初始化后还没跑过导入工具
     strings: null,
     videos: [],         // 视频墙：生成器产出的真视频列表（排除动态图），按时间倒序
     groups: [],         // 当前视图分组 [{label,count,items}]
@@ -66,7 +67,7 @@
   };
   let relToId = null;    // rel -> id：按稳定 rel 找照片，重建后依然对得上
   const importTool = { cap: null, status: null, events: [], timer: null, pollMs: 0,
-    pending: false, pendingTask: null, albumStale: false,
+    pending: false, pendingTask: null, pendingView: null, albumStale: false,
     runtime: null, rtKind: null, rtTimer: null, rtStatus: null, rtEvents: [] };
   const IMPORT_STAGES = ['扫描', '解析 EXIF / GPS', '生成缩略图', '写入索引', '完成'];
   const CLASSIFY_STAGES = ['扫描缩略图', '加载模型', '分类中', '写入清单', '完成'];
@@ -97,6 +98,7 @@
   const stage = $('#stage');
   const importPanel = $('#importPanel');
   const compressPanel = $('#compressPanel');
+  const setupPanel = $('#setupPanel');
   const counter = $('#counter');
   const capTools = $('#capTools');
   const capToggle = $('#capToggle');
@@ -206,10 +208,21 @@
           state.covers = (cov && typeof cov.albums === 'object' && cov.albums) || {};
         }
       } catch (_) { state.covers = {}; }
-      if (!binRes.ok) throw new Error('layout.bin HTTP ' + binRes.status);
-      const buf = await binRes.arrayBuffer();
-      state.strings = await strRes.json();
-      state.albums = (await albRes.json()).albums;
+      // 初始化后还没跑导入工具时，layout/strings/albums 可能都不存在。
+      // 这是正常的首次使用状态，交给 setup 面板引导，不要卡在「加载失败」。
+      let buf = new ArrayBuffer(0);
+      if (binRes.ok) buf = await binRes.arrayBuffer();
+      state.noIndex = !binRes.ok || !strRes.ok || !albRes.ok || buf.byteLength === 0;
+      if (state.noIndex) {
+        state.strings = {
+          thumbs: [], paths: [], names: [], cameras: [], albums: [], places: [],
+          geoPlaces: {}, liveVideos: {}, durations: [],
+        };
+        state.albums = [];
+      } else {
+        state.strings = await strRes.json();
+        state.albums = (await albRes.json()).albums;
+      }
       // UI 参数由 serve.py 直接读 config.json 提供，改配置刷新页面就生效，不用重跑生成器。
       try {
         state.ui = uiRes.ok ? await uiRes.json() : null;
@@ -436,8 +449,10 @@
       if (importTool.pending) {
         importTool.pending = false;
         const pendingTask = importTool.pendingTask;
+        const pendingView = importTool.pendingView || 'import';
         importTool.pendingTask = null;
-        switchView('import');
+        importTool.pendingView = null;
+        switchView(pendingView);
         if (pendingTask === 'classify') { $('#impTask').value = 'classify'; applyImportTask(true); }
       } else { renderImportNotice(); render(); }
     } catch (e) {
@@ -1131,6 +1146,27 @@
     return -1;
   }
 
+  function renderSetupNotice() {
+    const box = $('#setupNotice');
+    const cap = importTool.cap;
+    const impBtn = $('#setupImportBtn');
+    const cmpBtn = $('#setupCompressBtn');
+    let html = '';
+    if (cap) {
+      if (!cap.enabled) {
+        html = t("Server OS is {0}; the Album Import Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
+      } else if (!cap.transcodeEnabled) {
+        html = t("Batch Compress & Transcode Tool is unavailable on this server.");
+      } else if (cap.adminEnabled && !state.admin) {
+        html = t("This page requires the admin password. Click Admin in the top bar to log in before running the import.");
+      }
+    }
+    box.innerHTML = html;
+    box.classList.toggle('hidden', !html);
+    if (impBtn) impBtn.disabled = !!(cap && !cap.enabled);
+    if (cmpBtn) cmpBtn.disabled = !!(cap && !cap.transcodeEnabled);
+  }
+
   function renderImportNotice() {
     const box = $('#impNotice');
     const cap = importTool.cap;
@@ -1253,7 +1289,7 @@
 
   async function startSetup(kind) {
     if (state.adminEnabled && !state.admin) {
-      importTool.pending = true; showAdminModal(); return;
+      importTool.pending = true; importTool.pendingView = 'import'; showAdminModal(); return;
     }
     const url = kind === 'deps' ? '/api/tools/install-deps-start' : '/api/tools/download-model-start';
     const body = kind === 'deps' ? { indexUrl: $('#rtIndexUrl').value.trim() } : {};
@@ -1473,6 +1509,7 @@
       if (!$('#impWorkers').value) $('#impWorkers').value = d.workers || 8;
       renderImportNotice();
       renderImportStatus();
+      renderSetupNotice();
     } catch (_) {
       const tab = $('#importTab');
       tab.classList.add('disabled');
@@ -2040,7 +2077,9 @@
   async function startImport() {
     const cap = importTool.cap;
     if (!cap || !cap.enabled) return;
-    if (cap.adminEnabled && !state.admin) { importTool.pending = true; showAdminModal(); return; }
+    if (cap.adminEnabled && !state.admin) {
+      importTool.pending = true; importTool.pendingView = 'import'; showAdminModal(); return;
+    }
     // 目录由服务端配置固定，只读展示；不随请求提交。
     importTool.albumStale = false;
     const mode = $('#impMode').value;
@@ -2089,6 +2128,8 @@
   }
 
   function render() {
+    // 首次安装还没有索引时，正文统一显示引导面板；搜索框也先收起。
+    setupPanel.classList.add('hidden');
     // 地图浮层是 fixed + z-index:15，离开地图视图（含切到工具）必须先隐藏，
     // 否则它会盖在工具面板上，看起来像工具无响应。
     if (state.view !== 'map') mapWrap.classList.add('hidden');
@@ -2102,7 +2143,7 @@
       document.documentElement.classList.remove('dir-flat-on');
     }
     // 工具页只运行任务，不搜照片：隐藏顶栏搜索框。
-    const toolView = state.view === 'import' || state.view === 'compress';
+    const toolView = state.view === 'import' || state.view === 'compress' || state.noIndex;
     $('#search').classList.toggle('hidden', toolView);
     document.body.classList.toggle('tool-view', toolView);
     if (state.view !== 'import' && state.view !== 'compress' && importTool.albumStale) {
@@ -2125,6 +2166,25 @@
       return;
     }
     closeImport();
+    // 还没有索引：整页显示首次使用引导（工具侧栏仍可进入）。
+    if (state.noIndex) {
+      stage.classList.add('hidden');
+      mapWrap.classList.add('hidden');
+      $('#tagPanel').classList.add('hidden');
+      $('#tagToTop').classList.add('hidden');
+      $('#dirPanel').classList.add('hidden');
+      $('#dirToTop').classList.add('hidden');
+      $('#zoomTools').classList.add('hidden');
+      capTools.classList.remove('hidden');
+      capTools.classList.add('disabled');
+      capToggle.disabled = true;
+      document.body.classList.remove('cap-on');
+      setRailVisible(false);
+      counter.textContent = t('Setup needed');
+      setupPanel.classList.remove('hidden');
+      renderSetupNotice();
+      return;
+    }
     if (state.view === 'map') {
       setRailVisible(false);
       document.body.classList.remove('cap-on');
@@ -2460,6 +2520,20 @@
     }).join('');
   }
 
+  // 首次使用引导里的两个按钮：沿用侧栏工具入口的管理密码校验，不绕过登录。
+  function goSetupTool(view) {
+    const tab = view === 'import' ? $('#importTab') : $('#compressTab');
+    if (!tab || tab.classList.contains('disabled')) return;
+    if (view === 'import' && (importTool.cap?.adminEnabled || state.adminEnabled) && !state.admin) {
+      importTool.pending = true;
+      importTool.pendingTask = null;
+      importTool.pendingView = 'import';
+      showAdminModal();
+      return;
+    }
+    switchView(view);
+  }
+
   // 空态里的「去运行分类」：直达导入工具的 AI 分类模式，沿用原来的管理密码校验。
   function gotoClassify() {
     const tab = $('#importTab');
@@ -2467,6 +2541,7 @@
     if (importTool.cap?.adminEnabled && !state.admin) {
       importTool.pending = true;
       importTool.pendingTask = 'classify';
+      importTool.pendingView = 'import';
       showAdminModal();
       return;
     }
@@ -3294,6 +3369,9 @@
   });
 
   // ---------- 事件 ----------
+  $('#setupImportBtn').addEventListener('click', () => goSetupTool('import'));
+  $('#setupCompressBtn').addEventListener('click', () => goSetupTool('compress'));
+
   $('#tabs').addEventListener('click', async (e) => {
     const btn = e.target.closest('.tab');
     if (!btn) return;
@@ -3302,6 +3380,7 @@
     if (btn.dataset.view === 'import' && importTool.cap?.adminEnabled && !state.admin) {
       importTool.pending = true;
       importTool.pendingTask = null;
+      importTool.pendingView = 'import';
       showAdminModal();
       return;
     }

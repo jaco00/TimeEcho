@@ -453,6 +453,45 @@ body.lb-open{overflow:hidden}
 
 .empty{padding:80px 20px;text-align:center;color:var(--muted);font-size:14px}
 
+/* ---------- 首次使用引导：尚无索引时的两张卡片 ---------- */
+.setup-panel{max-width:980px;margin:28px auto 60px;padding:0 10px}
+.setup-head{display:flex;align-items:flex-start;gap:16px;padding:20px 22px;margin-bottom:14px;
+  border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+.setup-icon{width:44px;height:44px;flex:none;display:flex;align-items:center;justify-content:center;
+  border-radius:12px;background:var(--panel2);border:1px solid var(--line);color:var(--accent)}
+.setup-icon svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.setup-eyebrow{margin:0 0 4px;color:var(--accent);font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+.setup-head h1{margin:0 0 8px;font-size:22px;line-height:1.3;font-weight:650}
+.setup-lead{margin:0;color:var(--muted);font-size:13px;line-height:1.7}
+.setup-notice{margin-bottom:14px;padding:11px 14px;border:1px solid var(--line);border-radius:10px;
+  background:var(--panel2);color:var(--muted);font-size:12px;line-height:1.6}
+.setup-notice code{color:var(--accent);background:var(--panel);padding:2px 6px;border-radius:5px;font-size:11px}
+.setup-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.setup-card{position:relative;padding:22px 22px 20px;border:1px solid var(--line);border-radius:14px;
+  background:var(--panel);transition:border-color .18s,transform .18s}
+.setup-card:hover{border-color:var(--accent);transform:translateY(-2px)}
+.setup-card-main{border-color:var(--accent)}
+.setup-num{position:absolute;right:18px;top:18px;width:22px;height:22px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;background:var(--panel2);border:1px solid var(--line);
+  color:var(--muted);font-size:11px;font-weight:700}
+.setup-card-main .setup-num{background:var(--accent);border-color:var(--accent);color:#fff}
+.setup-card-ico{width:26px;height:26px;fill:none;stroke:var(--accent);stroke-width:1.6;
+  stroke-linecap:round;stroke-linejoin:round;margin-bottom:12px}
+.setup-card h2{margin:0 0 8px;font-size:16px;font-weight:650}
+.setup-card p{margin:0;color:var(--muted);font-size:12px;line-height:1.7}
+.setup-btn{margin-top:16px;padding:9px 16px;border-radius:9px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer;transition:border-color .15s}
+.setup-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.setup-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.setup-btn.primary:hover:not(:disabled){color:#fff;opacity:.92}
+.setup-btn:disabled{opacity:.45;cursor:not-allowed}
+.setup-foot{margin:14px 2px 0;color:var(--muted);font-size:11px;line-height:1.7;text-align:center}
+@media(max-width:760px){
+  .setup-panel{margin-top:16px;padding:0 8px}
+  .setup-head{padding:16px}
+  .setup-grid{grid-template-columns:1fr}
+}
+
 /* ---------- 管理模式 ---------- */
 .admin-btn{margin-left:0;padding:6px 10px;border-radius:8px;border:1px solid var(--line);
   background:var(--panel2);color:var(--muted);font-size:12px;white-space:nowrap;cursor:pointer;flex-shrink:0}

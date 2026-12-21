@@ -146,12 +146,12 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 
 ## 11. 发布到 GitHub 前必做
 
-当前 `config.json`、`serve_state.json` 含本机路径（`D:\linux\05.photo` 等），`serve.log`、`gen_fix.log`、`admin.json`（若在仓库内）含本地信息或密码哈希。`bin/` 是可执行文件。
+当前 `config.json`、`serve_state.json` 含本机路径（`D:\linux\05.photo` 等），`serve.log`、`gen_fix.log`、`admin.json`（若在仓库内）含本地信息或密码哈希。`bin/` 下的可执行文件不入库；`bin/vmaf.json` 是文本配置例外入库。给终端用户分发时，用 `python build_release.py` 生成自带 `bin/` 工具的 Windows zip 包（解压即用，无需下载）；该脚本会排除 `config.json`、`serve_state.json`、`admin.json`、`.cache/`、`.albumdata/`、`models/`、`site/maps.bak/` 等隐私/可重建数据。
 
 发布前需要：
 
 1. 仓库已提供 `config.example.json`（路径是占位示例），用户复制为 `config.json` 后改成自己的路径；真实 `config.json` 已被 `.gitignore` 排除。
-2. `.gitignore` 至少包含：`config.json`、`serve_state.json`、`admin.json`、`*.log`、`bin/`、`__pycache__/`、`.albumdata/`、`.cache/`、原图目录（`.albumdata/` 含回收站和封面等个人数据，`.cache/` 含全部派生数据，都不入库）。`site/maps/` 与 `site/maps.bak/` 原始瓦片可由 `fetch_tiles.py` 重新下载，已排除；`site/map.pmtiles`（约 40 MB）与 `site/vendor/` 的 MapLibre、pmtiles.js 需入库（离线依赖）。
+2. `.gitignore` 至少包含：`config.json`、`serve_state.json`、`admin.json`、`*.log`、`bin/`、`__pycache__/`、`.albumdata/`、`.cache/`、原图目录（`.albumdata/` 含回收站和封面等个人数据，`.cache/` 含全部派生数据，都不入库）。`bin/` 里只例外保留 `bin/vmaf.json`；avifenc / avifdec / magick / ffmpeg / ffprobe 的二进制不提交到仓库，只通过 `build_release.py` 打进 release zip。`site/maps/` 与 `site/maps.bak/` 原始瓦片可由 `fetch_tiles.py` 重新下载，已排除；`site/map.pmtiles`（约 40 MB）与 `site/vendor/` 的 MapLibre、pmtiles.js 需入库（离线依赖）。
 3. 确认仓库里没有 `admin.json`、真实照片、GeoNames 数据以外的个人数据。
 4. README 顶部的本地路径改成示例写法，并说明首次使用如何复制 example 配置。
 

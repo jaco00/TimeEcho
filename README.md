@@ -135,10 +135,15 @@ Tested with **70,000 photos**:
 ## 最佳实践：直接交给 AI 处理（例如 WorkBuddy）
 
 ```text
+安装包目录：<填写解压后的目录，例如 E:\photoApp\TimeEcho>
+照片目录：<填写你的照片目录，例如 E:\photoApp\photos>
+初始密码：admin123
 请阅读项目中的 README.md、AGENTS.md 和所有 Python 源代码。
 理解这个相册的工作原理、运行方式和本地路径配置。
-帮助我在当前电脑上配置并启动相册，让我能够通过浏览器正常浏览照片。
-如果缺少必要的路径配置，请询问我，不要猜测。
+先按 README「快速开始」运行 python initalbum.py，设置我的相册目录和管理密码（每个人的目录不同，不要沿用示例路径）。
+不需要在命令行运行 gen_album.py 生成缩略图或索引，也不要通过任何手段来进行照片导入，由页面上的引导让用户主动导入相册，因为照片可能很多，导入可能持续数小时。
+启动相册服务，让我能通过浏览器正常进入相册，由我来操作照片导入。
+如果确实缺少路径配置或数据，请询问我，不要猜测。
 完成后，告诉我如何启动和停止相册。
 以后我会直接通过自然语言告诉你需要修改什么功能，请根据我的需求直接修改代码，并保持项目原有的轻量化和静态离线架构。
 ```
@@ -151,52 +156,69 @@ Tested with **70,000 photos**:
 
 ### 第一步：初始化（只需一次）
 
-在 Windows 的交互终端里运行：
+每个人的照片目录都不同，先运行一次初始化脚本，设置你自己的相册目录和管理密码：
 
 ```bash
+cd TimeEcho
 python initalbum.py
 ```
 
 它会依次问你两件事：
 
-1. **相册目录** — 直接回车用当前默认（示例：`D:\photos\05.photo`），或输入你自己的照片目录。
-2. **管理密码** — 两次输入一致即写入 `admin.json`；**直接回车则不设密码，同时关闭管理模式**（工具页也随之免密）。
+1. **相册目录** — 输入你自己的照片目录（例如 `E:\photoApp\photos`）。
+2. **管理密码** — 两次输入一致即写入相册目录的 `admin.json`；**直接回车则不设密码，同时关闭管理模式**（工具页也随之免密）。
 
-随后脚本自动写入 `serve_state.json`、同步 `config.json` 的 `source_dir`、建好 `.albumdata/` 与 `.cache/` 骨架。**相册目录由此固定**，以后要换就重新运行本脚本。
+脚本会写入 `serve_state.json`、同步 `config.json` 的 `source_dir`、建好 `.albumdata/` 与 `.cache/` 骨架。**相册目录由此固定**，以后要换就重新运行本脚本。
 
-> 这是现在唯一的初始化入口。命令行 `gen_album.py --set-pwd` 只是旧版兼容，不建议再用。
+> 命令行 `gen_album.py --set-pwd` 只是旧版兼容，不建议再用。
 
-### 第二步：生成索引与缩略图
-
-```bash
-python gen_album.py             # 生成完成后自动启动服务
-python gen_album.py --no-serve  # 只生成、不启动服务
-```
-
-浏览器打开 `http://localhost:50002/`。
-
-照片源、输出路径、尺寸、缩放档位等都在 `config.json` 里改，不用改代码。第一步初始化时已写入相册目录；要临时覆盖，可以：
+### 第二步：启动服务
 
 ```bash
-python gen_album.py --source D:\other_photos
+python serve.py                     # 启动服务，默认端口 50002
 ```
 
-生成的数据分两个目录写在照片源下，不会留在项目根：`.albumdata/` 存**持久化数据**（`delete.json` 回收站、`cover.json` 相册封面、`admin.json` 密码、`favorites.txt` 收藏、`recyclebin/` 原图与缩略图），**必须备份**；`.cache/` 存**可重建的派生数据**（`thumbnail/` 缩略图、`layout.bin` / `*.json`、`cache.json` 等），整个删掉重跑生成器就会回来。详见 [ARCHITECTURE.md](ARCHITECTURE.md) §1。
+浏览器打开 `http://localhost:50002/`。停止服务：在运行窗口按 `Ctrl+C`。
 
----
+> 机器上有多个 Python 版本时，用你要用的那个解释器启动即可，例如：  
+> `"<Python 3.15 完整路径>\python.exe" serve.py --port 50002`
 
-## 常用命令
+### 页面为空时怎么办
 
-```bash
-python initalbum.py                 # 初始化相册目录 + 写配置 + 设置管理密码（交互，唯一推荐入口）
-python gen_album.py --refresh-exif  # 只刷新 EXIF，不碰缩略图
-python gen_album.py --regen-thumbs  # 只重生成缩略图
-python gen_album.py --force         # 忽略增量缓存，全量重建
-python gen_album.py --workers 4     # 指定进程数
-python serve.py                     # 单独启动服务（一般不用，gen_album.py 会自动拉起）
+如果打开后照片墙是空的，页面会显示引导卡片，按提示到侧栏「工具 → 相册导入工具」点「开始导入」即可生成缩略图和索引。工具在服务端运行，导入完成后回到相册页会自动刷新，不用敲命令。
+
+照片源、输出路径、尺寸、缩放档位等都在 `config.json` 里改，不用改代码。相册目录由服务端配置固定，网页工具页的目录框只读。
+
+数据写在照片源下，不会留在项目根：`.albumdata/` 存**持久化数据**（`delete.json` 回收站、`cover.json` 相册封面、`admin.json` 密码、`favorites.txt` 收藏、`recyclebin/` 原图与缩略图），**必须备份**；`.cache/` 存**可重建的派生数据**（`thumbnail/` 缩略图、`layout.bin` / `*.json`、`cache.json` 等），可由相册导入工具重新生成。详见 [ARCHITECTURE.md](ARCHITECTURE.md) §1。
+
+### 推荐目录结构 · Recommended directory structure
+
+![TimeEcho 工作流程 · TimeEcho workflow](docs/images/workflow.png)
+
+> 图中「相册目录 Album Directory」指初始化时填写的 `photos/`；自动建相册的是它内部的 `albums/` 子目录。
+> In the diagram, "Album Directory" means the `photos/` folder you set during init; albums come from its internal `albums/` subfolders.
+
+初始化时填写的 `photos/` 是相册根目录；只有 `photos/albums/` 下的子目录会自动创建相册：
+
+```text
+photos/                         相册根目录 · Album directory
+├── 2024/                       普通目录：照片进时间线，不建相册
+├── 2025/                       Regular folder: timeline only, no album
+└── albums/                     子目录自动创建相册 · subfolders become albums
+    ├── Family/
+    │   ├── photo001.jpg
+    │   └── photo002.jpg
+    ├── Travel/
+    │   ├── photo003.jpg
+    │   └── photo004.jpg
+    └── Landscape/
+        ├── photo005.jpg
+        └── photo006.jpg
 ```
 
-中断后重新运行（**不带 `--force`**）会从断点继续，不会从头再来。
+- 只有 `albums/` 下的**直接子目录**会自动成为相册；更深层的子目录归入该相册。Only direct subfolders of `albums/` become albums; deeper folders inherit the album.
+- `2024/`、`2025/` 等其他目录里的照片仍会进入时间线，但不会成为命名相册。Photos elsewhere still appear in the timeline, not in a named album.
+- 若压缩转码后仍要保留相册，输出目录请设为对应的 `albums/<相册名>/`。When compressing, output into the matching `albums/<name>/` folder to keep the album.
 
 ---
 
@@ -254,13 +276,14 @@ OpenWrt 路由器有一键安装脚本和 procd 自启服务，详见 [deploy/op
 
 ---
 
+
 ## 常见问题
 
 **Q：换台机器能自动装依赖吗？**  
-Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自动 `pip install`。ffmpeg/ffprobe 需自己放到 `bin/`（仓库不含二进制可执行文件）；其余全是标准库，展示端只需 Python 3。
+Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自动 `pip install`。外部工具（ffmpeg / ffprobe / avifenc / avifdec / magick）已随 Windows release 包一起分发，解压到 `bin/` 即可用，不需要额外下载；其余全是标准库，展示端只需 Python 3。若从源码仓库运行，需自行把上述工具放进 `bin/`（仓库不含二进制可执行文件），可用 `python build_release.py` 生成自带工具的安装包。
 
 **Q：缩略图什么时候重生成？**  
-`--force` / `--regen-thumbs`、文件改了、缩略图丢了、或改了缩略图配置（尺寸/质量/dpr）才会重生成；否则一律复用。只想刷新 EXIF 用 `--refresh-exif`。
+新增或修改了照片、缩略图丢失、或改了缩略图配置（尺寸 / 质量 / dpr）时，在「相册导入工具」里选「完整重建」即可；否则工具默认增量导入，已处理的文件一律复用。
 
 **Q：改了配置要重新生成吗？**  
 缩放档位、行高、图注开关这类前端展示项只改了 `config.json`，**刷新页面即生效**，不用重跑生成器。
@@ -277,11 +300,11 @@ Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自�
 
 ## 发布到 GitHub 前
 
-仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 已配置好，会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/`、`site/maps/`、`site/maps.bak/` 等。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不应入库；离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
+仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不入库。给终端用户分发时，用 `python build_release.py` 生成自带工具的 Windows zip 包（源码 + `bin/` 工具 + `site/map.pmtiles`），用户解压即用、无需下载。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
 
 ## License
 
 TimeEcho is open-source software licensed under the [MIT License](LICENSE).
 
-Third-party data and libraries (Esri map tiles, GeoNames, MapLibre, pmtiles.js) are used under their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-"# TimeEcho" 
+Third-party data and libraries (Esri map tiles, GeoNames, MapLibre, pmtiles.js) are used under their own licenses; see [THIRD\_PARTY\_NOTICES.md](THIRD_PARTY_NOTICES.md).  
+"# TimeEcho"

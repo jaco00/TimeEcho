@@ -347,5 +347,17 @@
   "Move {0} selected photos to trash? Originals and thumbnails move together into .albumdata/recyclebin under the album folder; metadata is kept.": "确定把选中的 {0} 张照片移入回收站吗？原图和缩略图会一起移动到相册目录下的 .albumdata/recyclebin，元数据保留。",
   "Move {0} selected photos to trash?\nOriginals and thumbnails move together into .albumdata/recyclebin under the album folder; metadata is kept.": "确定把选中的 {0} 张照片移入回收站吗？\n原图和缩略图会一起移动到相册目录下的 .albumdata/recyclebin，元数据保留。",
   "Zoom to fill": "放大到最大",
-  "Restore fit": "还原适应"
+  "Restore fit": "还原适应",
+  "First things first": "先做这一步",
+  "Welcome to TimeEcho": "欢迎使用 TimeEcho",
+  "No album data yet. Run the Album Import Tool on this Windows server to generate thumbnails, metadata and the index. The photo wall will appear automatically when it finishes.": "还没有相册数据。请在这台 Windows 服务器上运行「相册导入工具」，生成缩略图、元数据和索引。完成后照片墙会自动显示。",
+  "Build album data": "生成相册数据",
+  "Generate thumbnails, EXIF/GPS and the index for all photos and videos in the album folder. Already processed files are skipped, so you can run it again after adding new photos.": "为相册目录里的所有照片和视频生成缩略图、EXIF/GPS 和索引。已处理过的文件会自动跳过，添加新照片后可以再次运行。",
+  "Open Album Import Tool": "打开相册导入工具",
+  "Large library or big videos? Compress first": "照片很多或视频很大？先压缩",
+  "If you have many photos or large videos, run Batch Compress & Transcode Tool first. It converts RAW/HEIC to smaller AVIF and videos to smaller .venc.mp4 files; then import the compressed files.": "如果照片很多或视频体积大，先运行「批量压缩转码工具」。它会把 RAW/HEIC 转成更小的 AVIF、视频转成更小的 .venc.mp4，再导入压缩后的文件。",
+  "Open Compress Tool": "打开压缩工具",
+  "Recommended order: compress first (optional) → import → browse. Tools run on the server machine; if an admin password is set, click Admin in the top bar to log in first.": "建议顺序：先压缩（可选）→ 导入 → 浏览。工具在服务端本机运行；如果设置了管理密码，请先点击顶栏「管理」登录。",
+  "Setup needed": "需要先设置",
+  "Batch Compress & Transcode Tool is unavailable on this server.": "当前服务端不支持批量压缩转码工具。"
 }

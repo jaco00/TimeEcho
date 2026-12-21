@@ -19,7 +19,11 @@ venv/
 models/
 
 # 本地二进制工具：ffmpeg / ffprobe / ImageMagick 等，不入库
+# 例外：VMAF 模型配置是文本资源，必须入库
 bin/
+!bin/
+bin/*
+!bin/vmaf.json
 
 # 相册持久化数据与派生数据：源目录里出现时也忽略
 .albumdata/

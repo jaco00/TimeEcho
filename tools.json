@@ -1,0 +1,213 @@
+{
+  "ReservedCores": 2,
+  "ImageOutputExt": ".avif",
+  "VideoOutputExt": ".venc.mp4",
+  "SkipExt": ".skip,.av1,.h265",
+
+  "CategoryTags": [
+    { "tag": "food",     "label": "食物",     "desc": "菜品、饮料、食材" },
+    { "tag": "object",   "label": "物品",     "desc": "日用品、设备、电子产品" },
+    { "tag": "product",  "label": "商品",     "desc": "商品展示、购物商品" },
+    { "tag": "id",       "label": "证件",     "desc": "身份证、驾照、枫叶卡、护照、签证" },
+    { "tag": "doc",      "label": "文档",     "desc": "作业、合同、文件、纸质资料" },
+    { "tag": "receipt",  "label": "票据",     "desc": "收据、发票、小票、账单" },
+    { "tag": "note",     "label": "笔记",     "desc": "手写笔记、课堂笔记" },
+    { "tag": "paper",    "label": "纸质",     "desc": "纸质文件、纸张、打印材料" },
+    { "tag": "card",     "label": "卡片",     "desc": "卡片、卡片式照片、明信片" },
+    { "tag": "book",     "label": "书籍",     "desc": "书本页面、教材、杂志" },
+    { "tag": "board",    "label": "板书",     "desc": "黑板、白板、教室板书" },
+    { "tag": "screen",   "label": "拍摄屏幕", "desc": "PPT、投影、电脑、电视、手机屏幕" },
+    { "tag": "form",     "label": "表格",     "desc": "填写表格、申请表、登记表" }
+  ],
+
+  "VideoPolicy": {
+    "FallbackToCpu": true,
+    "ProtectDoviSource": true,
+    "QsvForceMain10": false,
+    "_note": "FallbackToCpu=QSV 失败自动回退 CPU；ProtectDoviSource=clean 默认跳过杜比视界源片；QsvForceMain10=true 会全局强制 p010le/Main10（不推荐，会把 8-bit 源升成 10-bit）"
+  },
+
+  "tools": {
+    "avifenc": {
+      "path": "",
+      "category": "image",
+      "enable_parallel": true,
+      "priority": 1,
+      "format": [".jpg", ".jpeg", ".png"],
+      "template_parameters": {
+        "QUALITY": 85
+      },
+      "parameters": [
+        ["--speed", "6"],
+        ["--jobs", "1"],
+        ["-q", "$QUALITY$"],
+        ["$IN$", "$OUT$"]
+      ]
+    },
+    "magick": {
+      "path": "",
+      "category": "image",
+      "enable_parallel": false,
+      "priority": 20,
+      "format": [".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".heic", ".heif", ".hif", ".jxl", ".jpx", ".jp2", ".j2k", ".jpc", ".jpm", ".jpt", ".tif", ".tiff", ".webp", ".bmp", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"],
+      "template_parameters": {
+        "QUALITY": 80 
+      },
+      "parameters": [
+        ["-limit", "thread", "1"],
+        ["-quality", "$QUALITY$"],
+        ["$IN$", "avif:$OUT$"]
+      ]
+    },
+    "ffmpeg": {
+      "path": "",
+      "category": "video",
+      "priority": 1,
+      "format": [".mp4", ".mov", ".wmv", ".avi", ".mkv"],
+
+      "modes": {
+
+        "cpu": {
+          "template_parameters": {
+            "CRF": 23
+          },
+          "parameters": [
+            ["-y"],
+            ["-hide_banner"],
+            ["-loglevel", "warning"],
+            ["-stats"],
+            ["-autorotate"],
+            ["-i", "$IN$"],
+            ["-map_metadata", "0"],
+            ["-movflags", "+use_metadata_tags+faststart"],
+            ["-c:v", "libx265"],
+            ["-x265-params", "log-level=error"],
+            ["-crf", "$CRF$"],
+            ["-preset", "medium"],
+            ["-c:a", "aac"],
+            ["-b:a", "128k"],
+            ["-f", "mp4"],
+            ["$OUT$"]
+          ]
+        },
+
+        "qsv": {
+          "template_parameters": {
+            "QUALITY": 21
+          },
+          "parameters": [
+            ["-y"],
+            ["-hide_banner"],
+            ["-loglevel", "warning"],
+            ["-stats"],
+            ["-autorotate"],
+            ["-i", "$IN$"],
+            ["-map_metadata", "0"],
+            ["-movflags", "+use_metadata_tags+faststart"],
+            ["-c:v", "hevc_qsv"],
+            ["-global_quality", "$QUALITY$"],
+            ["-preset", "slower"],
+            ["-c:a", "aac"],
+            ["-b:a", "128k"],
+            ["-f", "mp4"],
+            ["$OUT$"]
+          ]
+        },
+
+        "vcn": {
+          "template_parameters": {
+            "QP": 25
+          },
+          "parameters": [
+            ["-y"],
+            ["-hide_banner"],
+            ["-loglevel", "warning"],
+            ["-stats"],
+            ["-autorotate"],
+            ["-i", "$IN$"],
+            ["-map_metadata", "0"],
+            ["-movflags", "+use_metadata_tags+faststart"],
+            ["-c:v", "hevc_amf"],
+            ["-rc", "cqp"],
+            ["-qp_i", "$QP$"],
+            ["-qp_p", "$QP$"],
+            ["-qp_b", "$QP$"],
+            ["-quality", "quality"],
+            ["-c:a", "aac"],
+            ["-b:a", "128k"],
+            ["-f", "mp4"],
+            ["$OUT$"]
+          ]
+        },
+
+        "nvenc": {
+          "template_parameters": {
+            "CQ": 25
+          },
+          "parameters": [
+            ["-y"],
+            ["-hide_banner"],
+            ["-loglevel", "warning"],
+            ["-stats"],
+            ["-autorotate"],
+            ["-i", "$IN$"],
+            ["-map_metadata", "0"],
+            ["-movflags", "+use_metadata_tags+faststart"],
+            ["-c:v", "hevc_nvenc"],
+            ["-cq", "$CQ$"],
+            ["-preset", "p4"],
+            ["-rc-lookahead", "40"],
+            ["-c:a", "aac"],
+            ["-b:a", "128k"],
+            ["-f", "mp4"],
+            ["$OUT$"]
+          ]
+        }
+      }
+    }
+  },
+
+  "checker": [
+    {
+      "tool": "ffmpeg",
+      "name": "vmaf_checker",
+      "category": "video_quality",
+      "format": [".mp4", ".mov", ".mkv", ".avi"],
+      "metric_name":"VMAF",
+      "result_regex": "VMAF score:\\s*([0-9.]+)",
+      "grading": [
+        { "min": 90, "max": 100, "grade": "S", "color": "Green" },
+        { "min": 75, "max": 90,  "grade": "A", "color": "Cyan" },
+        { "min": 50, "max": 75,  "grade": "B", "color": "Yellow" },
+        { "min": 0,  "max": 50,  "grade": "C", "color": "Red" }
+      ],
+      "parameters": [
+        ["-hide_banner"],
+        ["-loglevel", "info"],
+        ["-ss", "$START_TIME$","-t","$DURATION$","-i", "$SRC$"],
+        ["-ss", "$START_TIME$", "-t","$DURATION$","-i", "$DST$"],
+        ["-lavfi", "libvmaf=model='path=bin/vmaf.json':n_subsample=$SUBSAMPLE$"],
+        ["-f", "null", "-"]
+      ]
+    },
+
+    {
+      "tool": "magick",
+      "name": "ssim_checker",
+      "category": "image_quality",
+      "format": [".jpg", ".jpeg", ".png", ".webp"],
+      "metric_name":"SSIM",
+      "result_regex": "[0-9.]+\\s+\\(([0-9.]+)\\)",
+      "value_transform": "1 - x",
+      "grading": [
+        { "min": 0.00, "max": 0.02, "grade": "S", "color": "Green" },
+        { "min": 0.02, "max": 0.05, "grade": "A", "color": "Cyan" },
+        { "min": 0.05, "max": 0.20, "grade": "B", "color": "Yellow" },
+        { "min": 0.2, "max": 1.00, "grade": "C", "color": "Red" }
+      ],
+      "parameters": [
+        ["compare", "-metric", "SSIM", "$SRC$", "$DST$", "null:"]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+# 本机配置与运行状态（含绝对路径 / 密码哈希，不入库）
+config.json
+serve_state.json
+admin.json
+*.log
+logs/
+
+# Python 运行缓存
+__pycache__/
+*.py[cod]
+*.pyc
+.venv/
+venv/
+
+# 可重建缓存：生成器产物、工具进度、依赖 wheel 缓存
+.cache/
+
+# AI 分类模型：由页面在线下载，不入库
+models/
+
+# 本地二进制工具：ffmpeg / ffprobe / ImageMagick 等，不入库
+bin/
+
+# 相册持久化数据与派生数据：源目录里出现时也忽略
+.albumdata/
+recyclebin/
+.transcode-history/
+
+# 地图原始瓦片可由 fetch_tiles.py 重新下载；
+# 注意保留 site/map.pmtiles 和 site/vendor/（离线运行需要）
+site/maps/
+site/maps.bak/
+
+# 本地预览 / 临时文件
+.preview/
+*.miora
+*.tmp
+*.part
+*.bak-thumb-*
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini

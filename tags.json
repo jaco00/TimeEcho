@@ -1,0 +1,265 @@
+{
+  "version": 1,
+  "language": "zh-CN",
+  "classification": {
+    "mode": "multi_label",
+    "allow_multiple_tags": true,
+    "parent_propagation": false,
+    "aggregation": "max",
+    "default_threshold": 0.002
+  },
+  "tags": [
+    {
+      "id": "people",
+      "name": "人物",
+      "name_en": "People",
+      "description": "照片中出现一个或多个人物，包括日常生活、活动和抓拍。",
+      "prompts": [
+        "A photograph containing one or more people",
+        "People in everyday life and activities",
+        "A person appearing in a photograph"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "portrait",
+      "name": "人像",
+      "name_en": "Portrait",
+      "description": "以人物面部、上半身或个人形象为主要拍摄对象的人像照片。",
+      "prompts": [
+        "A portrait photograph of a person",
+        "A close-up photograph of a person's face",
+        "A photograph focusing on a person's appearance"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "child",
+      "name": "儿童",
+      "name_en": "Child",
+      "description": "以儿童或婴幼儿为主要拍摄对象的照片。",
+      "prompts": [
+        "A photograph of a young child",
+        "A photograph of a baby or toddler",
+        "Children playing or doing everyday activities"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "group",
+      "name": "合影",
+      "name_en": "Group Photo",
+      "description": "多人合照、集体照、班级合影及团体活动照片。",
+      "prompts": [
+        "A group photograph of several people",
+        "A group portrait with multiple people",
+        "A class photo or family group photograph"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "animal",
+      "name": "动物",
+      "name_en": "Animal",
+      "description": "以动物为主要拍摄对象，包括野生动物、家养动物、鸟类和昆虫等。",
+      "prompts": [
+        "A photograph of an animal",
+        "A wild animal in its natural environment",
+        "An animal photographed up close"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "landscape",
+      "name": "风景",
+      "name_en": "Landscape",
+      "description": "以自然环境、户外景色或广阔景观为主要内容的照片。",
+      "prompts": [
+        "A scenic landscape photograph",
+        "A beautiful outdoor natural landscape",
+        "A wide view of a natural environment"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "sea",
+      "name": "海洋",
+      "name_en": "Sea",
+      "description": "海洋、海面、海浪及海岸线等海洋景观。",
+      "prompts": [
+        "A photograph of the sea and ocean",
+        "Ocean waves and blue seawater",
+        "A scenic view of the coastline"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "mountain",
+      "name": "山",
+      "name_en": "Mountain",
+      "description": "山峰、山脉、丘陵及山地景观。",
+      "prompts": [
+        "A photograph of mountains and mountain peaks",
+        "A scenic mountain landscape",
+        "Mountain ranges and hills"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "sky",
+      "name": "天空",
+      "name_en": "Sky",
+      "description": "以天空、云层、晚霞、日出或日落为主要视觉内容。",
+      "prompts": [
+        "A photograph of the sky and clouds",
+        "A beautiful sunset or sunrise in the sky",
+        "Blue sky with clouds"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "water",
+      "name": "水域",
+      "name_en": "Water",
+      "description": "湖泊、河流、溪流、瀑布、水库及其他内陆水域景观。",
+      "prompts": [
+        "A photograph of a lake or river",
+        "A scenic waterfall or flowing stream",
+        "A natural freshwater landscape"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "city",
+      "name": "城市",
+      "name_en": "City",
+      "description": "城市全景、城市天际线、街区及城市环境。",
+      "prompts": [
+        "A photograph of a cityscape",
+        "A panoramic view of a modern city",
+        "Urban buildings and city streets"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "building",
+      "name": "建筑",
+      "name_en": "Building",
+      "description": "以建筑物、房屋、楼宇或建筑结构为主要内容。",
+      "prompts": [
+        "A photograph of a building",
+        "An architectural structure",
+        "A photograph focusing on building design"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "street",
+      "name": "街道",
+      "name_en": "Street",
+      "description": "城市街道、道路、巷道及街道生活场景。",
+      "prompts": [
+        "A photograph of a street",
+        "An urban street scene",
+        "A city road with surrounding buildings"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "food",
+      "name": "食物",
+      "name_en": "Food",
+      "description": "食物、菜肴、水果、饮品及餐饮场景。",
+      "prompts": [
+        "A photograph of food and dishes",
+        "A meal served on a table",
+        "Food photography in a restaurant"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "id",
+      "name": "证件",
+      "name_en": "Identification Document",
+      "description": "身份证、护照、驾驶证、学生证及其他身份或资格证件。",
+      "prompts": [
+        "A photograph of an identification card",
+        "A passport or driver's license document",
+        "An identity document with text and a photo"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "document",
+      "name": "文档",
+      "name_en": "Document",
+      "description": "纸质文件、打印资料、合同、通知及其他书面文档。",
+      "prompts": [
+        "A photograph of a printed document",
+        "A paper document containing text",
+        "A scanned page of a document"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "screenshot",
+      "name": "截图",
+      "name_en": "Screenshot",
+      "description": "电脑、手机或其他设备生成的屏幕截图、软件界面和网页截图。",
+      "prompts": [
+        "A computer or smartphone screenshot",
+        "A screenshot of a software interface",
+        "A screenshot of a webpage or application"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "receipt",
+      "name": "收据票据",
+      "name_en": "Receipt",
+      "description": "购物小票、发票、收据、账单及消费凭证。",
+      "prompts": [
+        "A photograph of a shopping receipt",
+        "A paper invoice or payment bill",
+        "A printed receipt with transaction details"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "panorama",
+      "name": "全景",
+      "name_en": "Panorama",
+      "description": "横向或纵向宽幅全景照片，以及明显的全景拼接影像。",
+      "prompts": [
+        "A panoramic photograph with a very wide field of view",
+        "A wide panoramic landscape photograph",
+        "A stitched panorama photograph"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "macro",
+      "name": "微距",
+      "name_en": "Macro",
+      "description": "近距离拍摄微小物体、昆虫、花蕊或物体细节的照片。",
+      "prompts": [
+        "A macro photograph of a small subject",
+        "An extreme close-up photograph of fine details",
+        "A close-up macro photograph of an insect or flower"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "oldphoto",
+      "name": "老照片",
+      "name_en": "Old Photo",
+      "description": "具有明显年代感、褪色、旧相纸质感或历史影像特征的照片。",
+      "prompts": [
+        "An old vintage photograph",
+        "An aged photograph with faded colors",
+        "A historical family photograph from the past"
+      ],
+      "enabled": true
+    }
+  ]
+}

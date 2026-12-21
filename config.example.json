@@ -1,0 +1,95 @@
+{
+  "_comment": "TimeEcho 配置示例。复制为 config.json 后改成自己的路径；路径用 / 或 \\ 均可，相对路径基于程序目录。",
+
+  "project_root": ".",
+  "source_dir": "D:/photos/05.photo",
+
+  "output": {
+    "thumb_dir": "05.photo/.cache/thumbnail",
+    "data_dir": "05.photo/.albumdata",
+    "cache_dir": "05.photo/.cache",
+    "recyclebin_dir": "05.photo/.albumdata/recyclebin",
+    "site_dir": "site"
+  },
+
+  "thumb": {
+    "sizing": "adaptive",
+    "size": 1024,
+    "min_edge": 512,
+    "max_edge": 3000,
+    "target_row_height": 300,
+    "dpr": 1.5,
+    "quality": 82,
+    "format": "WEBP",
+    "layout": "mirror",
+    "_sizing_note": "adaptive = 按宽高比给长边；fixed = 全部用 size",
+    "_size_note": "缩略图长边 = ar × 目标行高(300) × 1.5容差 × dpr。dpr=1.5 对应 150% 屏幕缩放。",
+    "_layout_note": "mirror = 与源同目录结构；hashed = 两级哈希打散"
+  },
+
+  "wall": {
+    "zoom_levels": [100, 80, 60],
+    "default_zoom": 100,
+    "_zoom_note": "照片墙顶部的缩放档位（百分比），改完刷新页面即可生效。"
+  },
+
+  "performance": {
+    "max_workers": 8,
+    "codec_threads": 1,
+    "_workers_note": "默认 8 进程；CPU 核心数 < 8 时自动降为 cpu//2（至少 1）。",
+    "_codec_threads_note": "每个进程内 AVIF/WebP 编码库线程数；默认 1，0 = 跟随 CPU 核心数。"
+  },
+
+  "scan": {
+    "image_ext": [".avif", ".jpg", ".jpeg", ".png", ".heic", ".webp", ".bmp"],
+    "video_ext": [".mp4", ".mov", ".m4v", ".webm"],
+    "video_pair_suffixes": [".h265.mp4", ".venc.mp4", ".h264.mp4", ".mp4", ".mov"],
+    "exclude_dirs": [".thumb", ".albumdata", "site"],
+    "image_max_pixels": 300000000,
+    "_image_max_pixels_note": "放宽 Pillow 默认的 8947 万像素限制；设为 0 表示关闭检查。"
+  },
+
+  "video": {
+    "ffmpeg_path": "bin/ffmpeg.exe",
+    "ffprobe_path": "bin/ffprobe.exe",
+    "cover_enabled": true,
+    "cover_seek": 0.4,
+    "_cover_note": "真视频抽一帧做 WebP 封面；同名动态图复用配对图片的缩略图。",
+    "_cover_seek_note": "抽取封面的时间点(秒)，默认 0.4 避开黑场。"
+  },
+
+  "exif": {
+    "date_tags_priority": ["DateTimeOriginal", "DateTime", "filename", "mtime"],
+    "gps_datum": "wgs84",
+    "_gps_datum_note": "wgs84 = 原样存；gcj02 = 转成火星坐标（接国内底图时用）。本项目离线地图用 wgs84。"
+  },
+
+  "geo": {
+    "enabled": true,
+    "_note": "用 geo_data/ 的 GeoNames 离线反查城市；不联网、不需要 Key。places 里的手工地点优先。"
+  },
+
+  "album": {
+    "root": "05.photo/albums",
+    "_note": "该目录下每个子目录视为一个相册，名为 年.省.市 格式。"
+  },
+
+  "favorites_file": "05.photo/.albumdata/favorites.txt",
+
+  "places": [],
+
+  "map": {
+    "provider": "offline",
+    "_provider_note": "offline = MapLibre 本地瓦片底图（site/maps，Esri 街道图 z1-6，用 fetch_tiles.py 下载）；瓦片随 site/ 部署，运行时零联网。",
+    "max_zoom": 6,
+    "key": ""
+  },
+
+  "server": {
+    "host": "0.0.0.0",
+    "port": 50002,
+    "photos_url_prefix": "/photos",
+    "auto_start": true,
+    "_auto_start_note": "gen_album.py 生成完成后自动启动 serve.py（--no-serve 可关闭）；会先停掉上次自己启动的进程。"
+  }
+}

@@ -1,0 +1,13 @@
+# /etc/config/photoalbum — PhotoAlbum 部署配置样例
+# 由 install.sh 自动生成；这里只是给你看格式，方便手动改。
+#
+# app_dir   : serve.py / config.json / site/ 所在目录（程序目录）
+# album_dir : 原图 + .cache/thumbnail + .albumdata 所在目录（相册数据根目录）
+# python    : Python3 可执行文件；留空或删掉则用 /usr/bin/python3
+# port      : 监听端口；删掉此项则由程序目录里的 config.json 决定（默认 50002）
+
+config photoalbum 'main'
+	option app_dir '/data/photo'
+	option album_dir '/data/photo'
+	option python '/usr/bin/python3'
+	option port '50002'

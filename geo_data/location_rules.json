@@ -1,0 +1,36 @@
+{
+  "_comment": "Manual reverse-geocoding rules. overrides are checked before the nearest-city lookup; box = [lat_min, lat_max, lon_min, lon_max]. aliases merge sub-place keys into one canonical city key. Location keys are lowercase cc.province[.city].",
+  "overrides": [
+    {
+      "name": "Shenzhen west coast (Shekou / Nanshan / Qianhai / Bao'an)",
+      "box": [22.46, 22.62, 113.80, 113.99],
+      "location": "cn.guangdong.shenzhen"
+    },
+    {
+      "name": "Shenzhen centre (Futian / Luohu)",
+      "box": [22.51, 22.62, 113.99, 114.10],
+      "location": "cn.guangdong.shenzhen"
+    },
+    {
+      "name": "Shenzhen east (Longgang / Yantian / Dapeng)",
+      "box": [22.52, 22.78, 114.10, 114.65],
+      "location": "cn.guangdong.shenzhen"
+    },
+    {
+      "name": "Niagara Falls, Canadian side",
+      "box": [43.06, 43.12, -79.10, -79.06],
+      "location": "ca.ontario.niagara falls"
+    },
+    {
+      "name": "Detroit, US side",
+      "box": [42.25, 42.40, -83.15, -82.90],
+      "location": "us.michigan.detroit"
+    }
+  ],
+  "aliases": {
+    "cn.guangdong.bao'an centre": "cn.guangdong.shenzhen",
+    "cn.guangdong.tantou": "cn.guangdong.shenzhen",
+    "cn.guangdong.maozhou": "cn.guangdong.shenzhen",
+    "cn.guangdong.sanjianzai": "cn.guangdong.shenzhen"
+  }
+}

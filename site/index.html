@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TimeEcho · 岁月拾影</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261218a">
+<link rel="alternate icon" type="image/png" href="favicon-32.png?v=20261218a">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=20261218a">
+<link rel="stylesheet" href="style.css?v=20261222c">
+<link rel="stylesheet" href="vendor/maplibre-gl.css?v=20261219o">
+<script>try{if(localStorage.getItem('pa_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="side-top">
+    <img class="brand brand-dark" src="brand.png?v=20261220p" data-i18n="TimeEcho Photo Album" data-i18n-alt="TimeEcho Photo Album" alt="TimeEcho 岁月拾影">
+    <img class="brand brand-light" src="brand-light.png?v=20261220p" data-i18n="TimeEcho Photo Album" data-i18n-alt="TimeEcho Photo Album" alt="TimeEcho 岁月拾影">
+    <img class="brand-mini" src="favicon-32.png?v=20261218a" alt="TimeEcho">
+  </div>
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-view="timeline"><svg class="tab-ico"><use href="#i-image"/></svg><span data-i18n="Photos">照片</span></button>
+    <button class="tab" data-view="videos"><svg class="tab-ico"><use href="#i-video"/></svg><span data-i18n="Videos">视频</span></button>
+    <button class="tab" data-view="map"><svg class="tab-ico"><use href="#i-pin"/></svg><span data-i18n="Map">地图</span></button>
+    <div class="group-title" data-i18n="Library">资源库</div>
+    <button class="tab" data-view="favorites"><svg class="tab-ico"><use href="#i-star"/></svg><span data-i18n="Favorites">收藏夹</span></button>
+    <button class="tab" data-view="albums"><svg class="tab-ico"><use href="#i-albums"/></svg><span data-i18n="Albums">相册</span></button>
+    <button class="tab" data-view="tags"><svg class="tab-ico"><use href="#i-tag"/></svg><span data-i18n="Tags">标签</span></button>
+    <button class="tab" data-view="dirs"><svg class="tab-ico"><use href="#i-folder"/></svg><span data-i18n="Folders">文件夹</span></button>
+    <button class="tab hidden" data-view="trash" id="trashTab"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
+    <div class="group-title" data-i18n="Tools">工具</div>
+    <button class="tab" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
+    <button class="tab" data-view="compress" id="compressTab"><svg class="tab-ico"><use href="#i-compress"/></svg><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span></button>
+  </nav>
+  <div class="side-foot">
+    <div class="photo-count"><svg class="tab-ico"><use href="#i-image"/></svg><span class="counter" id="counter"></span></div>
+    <div class="storage" id="storage" data-i18n="Disk usage" data-i18n-title="Disk usage" title="磁盘占用">
+      <div class="storage-head">
+        <svg class="tab-ico" aria-hidden="true"><use href="#i-disk"/></svg>
+        <span class="storage-text" id="storageText"></span>
+      </div>
+      <div class="storage-track" id="storageTrack">
+        <span class="fill album" id="storageAlbum"></span>
+        <span class="fill other" id="storageOther"></span>
+      </div>
+    </div>
+    <div class="server-status" id="serverStatus" data-i18n="Server online" data-i18n-title="Server online" title="服务端在线">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span class="status-text">
+        <span class="status-name">TimeEcho</span>
+        <span class="status-ver">Ver 0.0.1</span>
+      </span>
+    </div>
+  </div>
+</aside>
+<div class="content">
+<header class="topbar">
+  <input id="search" type="search" data-i18n="Search filenames / places / cameras" data-i18n-ph="Search filenames / places / cameras" placeholder="搜索文件名 / 地点 / 相机" autocomplete="off">
+  <div class="cap-tools" id="capTools">
+    <button type="button" class="pill-toggle on" id="capToggle" aria-pressed="true"
+            data-i18n="Photo wall caption toggle" data-i18n-title="Photo wall caption toggle" title="信息 · 显示 / 隐藏图片下方文字">
+      <svg class="pill-ico" aria-hidden="true"><use href="#i-info"/></svg>
+      <span class="pill-text" data-i18n="Info">信息</span>
+      <span class="pill-switch" aria-hidden="true"><i></i></span>
+    </button>
+  </div>
+  <button type="button" class="pill-toggle on" id="darkToggle" aria-pressed="true"
+          data-i18n="Dark mode toggle" data-i18n-title="Dark mode toggle" title="dark mode 黑夜模式 · 切换黑白主题">
+    <svg class="pill-ico" aria-hidden="true"><use href="#i-moon"/></svg>
+    <span class="pill-text" data-i18n="Dark Mode">黑夜模式</span>
+    <span class="pill-switch" aria-hidden="true"><i></i></span>
+  </button>
+  <div class="tools">
+    <div class="zoom-tools" id="zoomTools">
+      <span class="zoom-label" data-i18n="Zoom">缩放</span>
+      <div class="zoom-seg" id="zoomSeg"></div>
+    </div>
+  </div>
+  <button type="button" class="admin-btn" id="adminBtn" data-i18n="Admin Mode" data-i18n-title="Admin Mode" title="管理模式">🔒 管理</button>
+  <button type="button" class="lang-btn" id="langBtn" title="Switch to Chinese">CN</button>
+</header>
+
+<!-- 管理模式登录 -->
+<div id="adminModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card">
+    <h3 id="adminModalTitle" data-i18n="Admin Mode">管理模式</h3>
+    <p id="adminModalDesc" data-i18n="Enter the admin password to select photos, download in bulk, or move them to trash.">输入管理员密码后可选中照片、批量下载或移入回收站。</p>
+    <input id="adminPwd" type="password" data-i18n="Admin Password" data-i18n-ph="Admin Password" placeholder="管理员密码" autocomplete="current-password">
+    <div class="modal-msg" id="adminMsg"></div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="adminCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="primary" id="adminSubmit" data-i18n="Enter Admin Mode">进入管理模式</button>
+    </div>
+  </div>
+</div>
+
+<!-- 目录浏览 -->
+<div id="dirModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card dir-modal-card">
+    <h3 data-i18n="Select Source Folder">选择源目录</h3>
+    <p data-i18n="Browse local folders, double-click to enter a subfolder, then click Select This Folder. Only folders are listed, no files.">浏览本机目录，双击进入子目录；选中后点「选择此目录」。只列目录，不显示文件。</p>
+    <input id="dirPathInput" type="text" data-i18n="Enter a path then press Enter, e.g. D:\05.raw_photos" data-i18n-ph="Enter a path then press Enter, e.g. D:\05.raw_photos" placeholder="输入路径后按回车，例如 D:\05.raw_photos" autocomplete="off" spellcheck="false">
+    <div id="dirMsg" class="modal-msg"></div>
+    <div id="dirList" class="dir-list"><div class="dir-empty" data-i18n="Loading...">加载中…</div></div>
+    <div id="dirCurrent" class="dir-current" data-i18n="Current: -">当前：—</div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="dirCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="primary" id="dirPick" data-i18n="Select This Folder">选择此目录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 多选操作条 -->
+<div id="selBar" class="sel-bar hidden">
+  <span class="sel-count" id="selCount" data-i18n="Selected 0">已选 0 张</span>
+  <span class="sel-size" id="selSize"></span>
+  <button type="button" id="selCover" class="hidden" data-i18n="Set as Album Cover">设为相册封面</button>
+  <button type="button" id="selDownload" data-i18n="Download as ZIP">打包下载</button>
+  <button type="button" id="selRecycle" class="danger" data-i18n="Move to Trash">移入回收站</button>
+  <button type="button" id="selRestore" class="hidden" data-i18n="Restore">恢复</button>
+  <button type="button" id="selClear" class="ghost" data-i18n="Clear Selection">清空选择</button>
+  <button type="button" id="selExit" class="ghost" data-i18n="Exit Admin">退出管理</button>
+</div>
+
+<!-- 相册导入工具 -->
+<section id="importPanel" class="import-panel hidden">
+  <div class="imp-head">
+    <div>
+      <h2 data-i18n="Album Import Tool">相册导入工具</h2>
+      <p data-i18n="Generate the thumbnails, index and other data the album needs; already-processed photos are skipped, only new ones are added.">生成相册需要的缩略图、索引等数据；处理过的照片会自动跳过，只补新增的。</p>
+    </div>
+    <span id="impBadge" class="imp-badge idle" data-i18n="Idle">待机</span>
+  </div>
+  <div id="impNotice" class="imp-notice hidden"></div>
+
+  <div class="imp-grid">
+    <div class="imp-card">
+      <h3 data-i18n="Run Parameters">运行参数</h3>
+      <label class="imp-field">
+        <span data-i18n="Task Type">任务类型</span>
+        <select id="impTask">
+          <option value="index" data-i18n="Generate Album Index (Thumbnails / Metadata)">生成相册索引（缩略图 / 元数据）</option>
+          <option value="classify" data-i18n="AI Image Classification (people / scenery / documents...)">AI 图片分类（人物 / 风景 / 文档…）</option>
+        </select>
+      </label>
+      <label class="imp-field">
+        <span data-i18n="Album Source Folder (read-only - configured by initalbum.py)">相册源目录（只读 · 由 initalbum.py 配置）</span>
+        <input id="impSource" type="text" readonly spellcheck="false" autocomplete="off" data-i18n="Album folder is fixed by server config and cannot be changed in the web page" data-i18n-title="Album folder is fixed by server config and cannot be changed in the web page" title="相册目录由服务端配置固定，不能在网页修改">
+      </label>
+      <div id="impSourceHint" class="imp-hint"><span data-i18n="To change the folder, re-run in Windows Terminal">要更换目录，请在 Windows 终端重新运行</span> <code>python initalbum.py</code>。</div>
+      <div id="impActionMsg" class="imp-hint" hidden></div>
+      <div class="imp-row">
+        <label class="imp-field">
+          <span id="impModeLabel" data-i18n="Generation Mode">生成模式</span>
+          <select id="impMode">
+            <option value="incremental" data-i18n="Incremental (recommended)">增量生成（推荐）</option>
+            <option value="full" data-i18n="Full Rebuild">完整重建</option>
+          </select>
+        </label>
+        <label class="imp-field" id="impWorkersField">
+          <span data-i18n="Worker Processes">工作进程</span>
+          <input id="impWorkers" type="number" min="1" max="16" value="8">
+        </label>
+        <label class="imp-field hidden" id="clsThreadsField">
+          <span data-i18n="CPU Threads (1 - all cores)">CPU 线程（1–全部核心）</span>
+          <input id="clsThreads" type="number" min="1" max="64" value="4" data-i18n="1 to all logical cores, half by default; higher is faster but uses more CPU" data-i18n-title="1 to all logical cores, half by default; higher is faster but uses more CPU" title="1 到全部逻辑核心，默认取一半；数值越大越快，CPU 占用也越高">
+        </label>
+      </div>
+      <div class="imp-checks" id="impIndexChecks">
+        <label><input type="checkbox" id="impRegen"> <span data-i18n="Force refresh thumbnails">强制刷新缩略图</span></label>
+        <label><input type="checkbox" id="impExif"> <span data-i18n="Re-parse EXIF">重新解析 EXIF</span></label>
+      </div>
+      <div class="imp-hint" id="impClassifyHint" hidden><span data-i18n="Classify with existing thumbnails for multi-label tagging; one image can match several tags. Results are written per tag into the album's">用已有缩略图做多标签分类；每张图可同时命中多类。结果按标签写入相册目录的</span> <code>.albumdata/ai-classify/lists/*.list</code><span data-i18n=". Stopping and resuming continues from the completed list. CPU threads default to half the core count and range from 1 to all cores; higher is faster but uses more CPU.">。停止后再开可按已完成清单续跑。CPU 线程默认取核心数的一半，可调 1 到全部核心，越大越快但占用越高。</span></div>
+      <div id="impRuntime" class="imp-runtime" hidden>
+        <div class="imp-rt-head" data-i18n="Runtime Environment">运行环境</div>
+        <div class="imp-rt-row"><span class="imp-rt-dot" id="rtDepsDot"></span><span data-i18n="Classification Dependencies">分类依赖</span><span class="imp-rt-state" id="rtDepsState" data-i18n="Detecting...">检测中…</span><button type="button" id="rtDepsBtn" class="imp-rt-btn" data-i18n="Install">安装</button></div>
+        <div class="imp-rt-row"><span class="imp-rt-dot" id="rtModelDot"></span><span data-i18n="AI Model">AI 模型</span><span class="imp-rt-state" id="rtModelState" data-i18n="Detecting...">检测中…</span><button type="button" id="rtModelBtn" class="imp-rt-btn" data-i18n="Download">下载</button></div>
+        <div class="imp-rt-row"><span class="imp-rt-dot" id="rtUrlDot"></span><span data-i18n="Download Source">下载源</span><input id="rtIndexUrl" type="text" data-i18n="Default PyPI (Tsinghua/Aliyun mirror URL allowed)" data-i18n-ph="Default PyPI (Tsinghua/Aliyun mirror URL allowed)" placeholder="默认 PyPI（可填清华/阿里镜像地址）" spellcheck="false" autocomplete="off"></div>
+        <div class="imp-rt-progress" id="rtProgress" hidden>
+          <div class="imp-rt-line"><span id="rtWhat" data-i18n="Preparing...">准备中…</span><span id="rtSpeed">—</span></div>
+          <div class="imp-progress"><div id="rtBar"></div></div>
+          <div class="imp-rt-line"><span id="rtFilePct"></span><span id="rtElapsed">0s</span></div>
+          <button type="button" id="rtCancel" class="danger imp-rt-cancel" data-i18n="Stop Installation">停止安装</button>
+        </div>
+      </div>
+      <div class="imp-actions">
+        <button type="button" id="impStart" class="primary" data-i18n="Start Import">开始导入</button>
+        <button type="button" id="impStop" class="danger" disabled data-i18n="Stop">停止</button>
+      </div>
+    </div>
+
+    <div class="imp-card">
+      <h3 data-i18n="This Run">本次运行</h3>
+      <div class="imp-stats">
+        <div><span id="impDoneLabel" data-i18n="Completed">已完成</span><strong id="impDone">0</strong></div>
+        <div><span id="impTotalLabel" data-i18n="Total Photos">总照片</span><strong id="impTotal">0</strong></div>
+        <div><span data-i18n="Processing Speed">处理速度</span><strong id="impSpeed">—</strong></div>
+        <div><span id="impCachedLabel" data-i18n="Cache Reuse">缓存复用</span><strong id="impCached">0</strong></div>
+        <div><span data-i18n="Failed">失败</span><strong id="impFailed">0</strong></div>
+        <div><span data-i18n="ETA">预计剩余</span><strong id="impEta">—</strong></div>
+      </div>
+      <div class="imp-progress"><div id="impBar"></div></div>
+      <div class="imp-stages" id="impStages"></div>
+      <div class="imp-meta"><span id="impStage" data-i18n="Idle">待机</span><span id="impElapsed">0s</span></div>
+    </div>
+  </div>
+
+  <div class="imp-card">
+    <h3><span data-i18n="Details">处理明细</span> <span id="impCount" class="imp-count"></span></h3>
+    <div id="impEvents" class="imp-events"><div class="imp-empty" data-i18n="Waiting to start...">等待任务开始…</div></div>
+  </div>
+</section>
+
+<!-- 批量压缩转码工具（界面演示：数据为示例，后端接口待接入） -->
+<section id="compressPanel" class="import-panel compress-panel hidden">
+  <div class="imp-head">
+    <div>
+      <h2 data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</h2>
+      <p data-i18n="Convert RAW and HEIC photos from your camera into smaller AVIF files, and videos into files ending in .venc.mp4. Below you can see how much space each file and the whole batch saved.">把相机里的 RAW、HEIC 照片批量转成体积更小的 AVIF，视频转成以 .venc.mp4 结尾的文件；下面能看到每个文件和整体省了多少空间。</p>
+    </div>
+    <span id="cmpBadge" class="imp-badge idle" data-i18n="Ready">就绪</span>
+  </div>
+  <div id="cmpNotice" class="imp-notice" data-i18n="Both source and output folders can be browsed or typed; output defaults to the album folder and normally needs no change. For compressing TV shows or courseware you can pick another folder. Images convert to AVIF first, then videos to venc.mp4; during video conversion both overall and per-video progress are shown. The task runs on the server machine and requires admin login.">源目录与输出目录都可浏览/输入；输出默认相册目录，一般无需修改，压缩电视剧/课件时可改成其他目录。图片先转 AVIF、视频后转 venc.mp4；视频转码时显示整体与单个视频进度。任务在服务端本机运行，需管理模式登录。</div>
+
+  <div class="imp-grid">
+    <div class="imp-card">
+      <h3 data-i18n="Run Parameters">运行参数</h3>
+      <label class="imp-field">
+        <span data-i18n="Source Folder (where RAW files are - any path allowed)">源目录（RAW 所在目录 · 可输入任意路径）</span>
+        <div class="imp-dir-row">
+          <input id="cmpSource" type="text" value="D:\05.raw_photos" data-i18n="e.g. D:\05.raw_photos or \\NAS\raw" data-i18n-ph="e.g. D:\05.raw_photos or \\NAS\raw" placeholder="例如 D:\05.raw_photos 或 \\NAS\raw" autocomplete="off" spellcheck="false">
+          <button type="button" id="cmpBrowse" class="dir-browse-btn" data-i18n="Browse local folders" data-i18n-title="Browse local folders" title="浏览本机目录">浏览…</button>
+        </div>
+      </label>
+      <label class="imp-field" style="margin-top:12px">
+        <span data-i18n="Output Folder (default album folder - normally no change, click to edit)">输出目录（默认相册目录 · 一般无需修改，可点击修改）</span>
+        <div class="imp-dir-row">
+          <input id="cmpTarget" type="text" value="" data-i18n="Default album folder (auto-detected)" data-i18n-ph="Default album folder (auto-detected)" placeholder="默认相册目录（自动读取）" autocomplete="off" spellcheck="false">
+          <button type="button" id="cmpTargetBrowse" class="dir-browse-btn" data-i18n="Browse local folders" data-i18n-title="Browse local folders" title="浏览本机目录">浏览…</button>
+        </div>
+        <div class="imp-hint" style="margin-top:6px" data-i18n="Defaults to the album folder; change it when compressing TV shows, courseware or other files that don't belong in the album.">默认写入相册目录；压缩电视剧、课件等不进相册的文件时改成自己的目录。</div>
+        <div id="cmpTargetHint" class="imp-hint" style="margin-top:4px"></div>
+      </label>
+      <div class="imp-row">
+        <label class="imp-field">
+          <span data-i18n="Processing Type">处理类型</span>
+          <select id="cmpKind">
+            <option data-i18n="Images + Videos (all)">图片 + 视频（全部）</option>
+            <option data-i18n="Images only -> AVIF">仅图片 → AVIF</option>
+            <option data-i18n="Videos only -> venc.mp4">仅视频 → venc.mp4</option>
+          </select>
+        </label>
+        <label class="imp-field">
+          <span data-i18n="Video Encoder">视频编码器</span>
+          <select id="cmpEncoder">
+            <option value="auto" data-i18n="Auto Detect">自动检测</option>
+            <option value="cpu">CPU (libx265)</option>
+            <option value="qsv">Intel QSV</option>
+            <option value="nvenc">NVIDIA NVENC</option>
+            <option value="vcn">AMD VCN</option>
+          </select>
+        </label>
+      </div>
+      <div class="imp-row">
+        <label class="imp-field">
+          <span id="cmpAvifQLabel" data-i18n="avifenc Quality">avifenc 质量</span>
+          <input id="cmpAvifQ" type="number" value="85" min="1" max="100">
+        </label>
+        <label class="imp-field">
+          <span id="cmpMagickQLabel" data-i18n="magick Quality">magick 质量</span>
+          <input id="cmpMagickQ" type="number" value="80" min="1" max="100">
+        </label>
+      </div>
+      <div class="imp-row">
+        <label class="imp-field">
+          <span id="cmpVideoQLabel" data-i18n="Video CRF">视频 CRF</span>
+          <input id="cmpVideoQ" type="number" value="23">
+        </label>
+        <label class="imp-field">
+          <span data-i18n="Image Threads (1-16)">图片并发线程（1–16）</span>
+          <input id="cmpWorkers" type="number" min="1" max="16" value="8">
+        </label>
+        <label class="imp-field">
+          <span data-i18n="Video Concurrency">视频并发</span>
+          <input type="text" value="1" disabled data-i18n="Videos transcode serially to avoid maxing out CPU/GPU" data-i18n-title="Videos transcode serially to avoid maxing out CPU/GPU" title="视频按串行转码，避免占满 CPU/GPU">
+        </label>
+      </div>
+      <div class="imp-checks">
+        <label><input type="checkbox" checked disabled> <span data-i18n="Skip existing outputs">跳过已存在的产物</span></label>
+        <label><input type="checkbox" id="cmpShowDetails"> <span data-i18n="Show executed commands">显示执行命令</span></label>
+      </div>
+      <div class="imp-actions">
+        <button type="button" id="cmpStart" class="primary" data-i18n="Start Compression">开始压缩</button>
+        <button type="button" id="cmpStop" class="danger" disabled data-i18n="Stop">停止</button>
+      </div>
+      <div id="cmpActionMsg" class="imp-hint" hidden></div>
+    </div>
+
+    <div class="imp-card">
+      <h3 data-i18n="This Run">本次运行</h3>
+      <div class="cmp-stats">
+        <div><span data-i18n="Completed">已完成</span><strong id="cmpStatDone">0</strong></div>
+        <div><span data-i18n="Total Files">总文件</span><strong id="cmpStatTotal">0</strong></div>
+        <div><span data-i18n="Success / Failed">成功 / 失败</span><strong id="cmpStatOk">0 / 0</strong></div>
+        <div><span data-i18n="Overall Ratio">整体压缩率</span><strong id="cmpStatRatio">—</strong></div>
+        <div><span data-i18n="Original Size">原始大小</span><strong id="cmpStatSrc">—</strong></div>
+        <div><span data-i18n="Output Size">输出大小</span><strong id="cmpStatOut">—</strong></div>
+        <div><span data-i18n="Space Saved">节省空间</span><strong id="cmpStatSaved">—</strong></div>
+        <div><span data-i18n="Processing Speed">处理速度</span><strong id="cmpStatSpeed">—</strong></div>
+        <div><span data-i18n="ETA">预计剩余</span><strong id="cmpStatEta">—</strong></div>
+      </div>
+      <div class="cmp-phases">
+        <div class="cmp-phase" id="cmpPhaseImage">
+          <div class="cmp-phase-head"><span class="cmp-phase-tag">1</span><b data-i18n="Images -> AVIF">图片 → AVIF</b><span class="cmp-phase-state" id="cmpImageState" data-i18n="Waiting">等待中</span></div>
+          <div class="imp-progress"><div id="cmpImageBar" style="width:0%"></div></div>
+          <div class="imp-meta"><span id="cmpImageCount" data-i18n="0 / 0 photos">0 / 0 张</span><span data-i18n="Overall progress, no per-file progress">整体进度 · 无单文件进度</span></div>
+        </div>
+        <div class="cmp-phase" id="cmpPhaseVideo">
+          <div class="cmp-phase-head"><span class="cmp-phase-tag">2</span><b data-i18n="Videos -> venc.mp4">视频 → venc.mp4</b><span class="cmp-phase-state" id="cmpVideoState" data-i18n="Waiting">等待中</span></div>
+          <div class="imp-progress"><div id="cmpVideoBar" style="width:0%"></div></div>
+          <div class="imp-meta"><span id="cmpVideoOverallText" data-i18n="0 / 0 videos - overall progress">0 / 0 个 · 整体进度</span><span id="cmpVideoETA">—</span></div>
+          <div class="cmp-current hidden" id="cmpCurrentBox">
+            <div class="cmp-current-head"><span data-i18n="Current Video">当前视频</span><span id="cmpCurrentName"></span></div>
+            <div class="imp-progress current"><div id="cmpCurrentBar" style="width:0%"></div></div>
+            <div class="imp-meta"><span id="cmpCurrentDetail"></span><span id="cmpCurrentPct">—</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="imp-meta"><span data-i18n="Order: images first, then videos">顺序：先图片，后视频</span><span id="cmpElapsed" data-i18n="Elapsed 0 sec">已用 0 秒</span></div>
+    </div>
+  </div>
+
+  <div class="imp-card">
+    <h3>整体压缩效果 <span class="imp-count" data-i18n="By Type">按类型汇总</span></h3>
+    <div class="cmp-summary">
+      <div class="cmp-total">
+        <div class="cmp-total-num" id="cmpSumRatio">0<span>%</span></div>
+        <div class="cmp-total-label" data-i18n="Total Size Reduction">总体积减少</div>
+        <div class="cmp-compare">
+          <div class="cmp-save-label"><span data-i18n="Size Reduction">体积减少占比</span> <b id="cmpSumRatioBar" style="color:#37cf90">0%</b></div>
+          <div class="cmp-track output"><i id="cmpSumOutBar" style="width:0%"></i></div>
+        </div>
+        <div class="cmp-legend"><span><span data-i18n="Original">原始</span> <b id="cmpSumSrc">—</b></span><span><span data-i18n="Output">输出</span> <b id="cmpSumOut">—</b></span></div>
+      </div>
+      <div class="cmp-kinds">
+        <div class="cmp-kind">
+          <span class="cmp-kico">AVIF</span>
+          <div><b data-i18n="Images -> AVIF">图片 → AVIF</b><small id="cmpSumImageText" data-i18n="0 photos - images total">0 张 · 图片累计</small></div>
+          <strong id="cmpSumImageRatio">—</strong>
+        </div>
+        <div class="cmp-kind">
+          <span class="cmp-kico">MP4</span>
+          <div><b data-i18n="Videos -> venc.mp4">视频 → venc.mp4</b><small id="cmpSumVideoText" data-i18n="0 videos - videos total">0 个 · 视频累计</small></div>
+          <strong id="cmpSumVideoRatio">—</strong>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="imp-card">
+    <h3>处理明细 <span class="imp-count" id="cmpRowsCount" data-i18n="Live per-file compression ratio">实时显示单文件压缩率</span></h3>
+    <div class="cmp-table">
+      <div class="cmp-row head"><span data-i18n="Status">状态</span><span data-i18n="File">文件</span><span data-i18n="Type">类型</span><span data-i18n="Original">原始</span><span data-i18n="Output">输出</span><span data-i18n="Ratio">压缩率</span><span data-i18n="Saved">节省</span><span data-i18n="Tool">工具</span><span data-i18n="Elapsed">耗时</span></div>
+      <div id="cmpDemoRows" class="hidden">
+      <div class="cmp-row"><span class="st done" data-i18n="Done">完成</span><span class="name">DSC_08241.ARW → DSC_08241.avif</span><span data-i18n="Image">图片</span><span>28.4 MB</span><span>4.6 MB</span><span class="ratio good">83.8%</span><span>23.8 MB</span><span>avifenc</span><span>0.8s</span></div>
+      <div class="cmp-row"><span class="st done" data-i18n="Done">完成</span><span class="name">DSC_08242.ARW → DSC_08242.avif</span><span data-i18n="Image">图片</span><span>27.9 MB</span><span>5.1 MB</span><span class="ratio good">81.7%</span><span>22.8 MB</span><span>avifenc</span><span>0.9s</span></div>
+      <div class="cmp-row"><span class="st done" data-i18n="Done">完成</span><span class="name">IMG_2031.heic → IMG_2031.avif</span><span data-i18n="Image">图片</span><span>12.6 MB</span><span>3.4 MB</span><span class="ratio mid">73.0%</span><span>9.2 MB</span><span>magick</span><span>1.2s</span></div>
+      <div class="cmp-row"><span class="st fail" data-i18n="Failed">失败</span><span class="name">DSC_08301.CR3 → DSC_08301.avif</span><span data-i18n="Image">图片</span><span>31.2 MB</span><span>—</span><span class="ratio low">—</span><span>—</span><span>magick</span><span>1.5s</span></div>
+      <div class="cmp-row"><span class="st done" data-i18n="Done">完成</span><span class="name">VID_20231005.mp4 → VID_20231005.venc.mp4</span><span data-i18n="Video">视频</span><span>1.2 GB</span><span>318 MB</span><span class="ratio good">74.0%</span><span>906 MB</span><span>ffmpeg (qsv)</span><span>38.6s</span></div>
+      <div class="cmp-row"><span class="st warn" data-i18n="Processing">处理中</span><span class="name">VID_20231006.mp4 → VID_20231006.venc.mp4</span><span data-i18n="Video">视频</span><span>986 MB</span><span>324 MB</span><span class="ratio mid">67.1%</span><span>662 MB</span><span>ffmpeg (qsv)</span><span>42.1s</span></div>
+      </div>
+      <div id="cmpLiveRows"><div class="imp-empty" data-i18n="Waiting to start...">等待任务开始…</div></div>
+    </div>
+    <div id="cmpCmdBox" class="cmp-cmd-box hidden">
+      <h4>执行命令 <span class="imp-count" data-i18n="Last 200 entries">最近 200 条</span></h4>
+      <pre id="cmpCmdLog"></pre>
+    </div>
+  </div>
+</section>
+
+<section id="tagPanel" class="tag-panel hidden">
+  <div class="tag-panel-head">
+    <h2 data-i18n="Browse by Tag">按标签浏览</h2>
+    <span id="tagTotal"></span>
+  </div>
+  <div id="tagGrid" class="tag-grid"></div>
+  <div id="tagWallHead" class="tag-wall-head hidden">
+    <h3 id="tagWallTitle"></h3>
+    <span id="tagWallCount"></span>
+  </div>
+</section>
+
+<section id="dirPanel" class="dir-panel hidden">
+  <nav id="dirCrumb" class="dir-crumb" data-i18n="Folder path" data-i18n-aria="Folder path" aria-label="目录路径"></nav>
+  <div id="dirHead" class="dir-head">
+    <span id="dirTotal"></span>
+    <button id="dirExpand" class="dir-expand" type="button" data-i18n="Flatten all subfolders (with covers); collapse to browse by hierarchy" data-i18n-title="Flatten all subfolders (with covers); collapse to browse by hierarchy" title="平铺显示全部子目录（带封面），收起后按层级浏览">平铺</button>
+  </div>
+  <div id="dirGrid" class="dir-grid"></div>
+  <div id="dirFlatGrid" class="dir-grid hidden"></div>
+  <div id="dirWallHead" class="dir-wall-head hidden">
+    <h3 id="dirWallTitle"></h3>
+    <span id="dirWallCount"></span>
+  </div>
+</section>
+<main id="stage" class="stage"></main>
+</div>
+
+<div id="yearRail" class="year-rail hidden">
+  <div class="yr-track"></div>
+  <div class="yr-dots" id="yrDots"></div>
+  <div class="yr-labels" id="yrLabels"></div>
+  <div class="yr-handle" id="yrHandle"></div>
+  <div class="yr-bubble hidden" id="yrBubble"></div>
+</div>
+
+<button id="tagToTop" class="tag-to-top hidden" type="button" data-i18n="Back to top tags" data-i18n-title="Back to top tags" title="回到顶部标签">
+  <svg><use href="#i-up"/></svg><span data-i18n="Back to Tags">回到标签</span>
+</button>
+<button id="dirToTop" class="tag-to-top hidden" type="button" data-i18n="Back to folder list" data-i18n-title="Back to folder list" title="回到目录列表">
+  <svg><use href="#i-up"/></svg><span data-i18n="Back to Folders">回到目录</span>
+</button>
+
+<div id="loading" class="loading"><span class="spin"></span> <span data-i18n="Loading photo index...">正在加载照片索引…</span></div>
+
+<svg class="svg-defs" aria-hidden="true" focusable="false">
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 17l5-5 3.5 3.5L16 12l4 4"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 10l4-2.5v9L17 14z"/></symbol>
+  <symbol id="i-albums" viewBox="0 0 24 24"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v11a3 3 0 003 3h11"/><circle cx="11.5" cy="8" r="1.3"/><path d="M8 15l3.5-3 2.5 2.2 2.7-3 4.3 4"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h4l2 2h8a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2V6z"/><path d="M3 10h18"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13.5" r="3.2"/></symbol>
+  <symbol id="i-aperture" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3l4.5 7.8M20 8.2l-8.8.5M20 15.8l-4.4-7.6M12 21l-4.4-7.8M4 15.8l8.8-.5M4 8.2l4.4 7.6"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s7-6.4 7-12a7 7 0 1 0-14 0c0 5.6 7 12 7 12z"/><circle cx="12" cy="9" r="2.4"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2-4.5-4.4 6.2-.9z"/></symbol>
+  <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12 3H4v8l9 9 8-8-9-9z"/><circle cx="8" cy="8" r="1.4"/></symbol>
+  <symbol id="i-tag-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 20c.6-3.4 3.2-5.5 6.5-5.5s5.9 2.1 6.5 5.5"/></symbol>
+  <symbol id="i-tag-animal" viewBox="0 0 24 24"><circle cx="8" cy="9" r="1.4"/><circle cx="16" cy="9" r="1.4"/><circle cx="12" cy="6.5" r="1.4"/><path d="M7 15c0-2.5 2.2-4 5-4s5 1.5 5 4c0 2-1.5 3-5 3s-5-1-5-3z"/></symbol>
+  <symbol id="i-tag-nature" viewBox="0 0 24 24"><path d="M3 19l6-9 4 5 3-4 5 8z"/><circle cx="17" cy="6" r="2"/></symbol>
+  <symbol id="i-tag-city" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="1"/><path d="M9 7h2M13 7h2M9 11h2M13 11h2M9 15h2M13 15h2"/></symbol>
+  <symbol id="i-tag-food" viewBox="0 0 24 24"><path d="M6 3v8M4 3v4a2 2 0 004 0V3M18 3v18M15 3c0 3 3 3 3 6"/></symbol>
+  <symbol id="i-tag-doc" viewBox="0 0 24 24"><path d="M6 3h9l3 3v15H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></symbol>
+  <symbol id="i-tag-pano" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M2 15l5-4 4 3 4-4 7 6"/></symbol>
+  <symbol id="i-tag-old" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="12" height="10" rx="1"/><circle cx="9.5" cy="10" r="1.5"/><path d="M7 16l4-4 3 3 2-2 2 3"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r="0.9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-disk" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3.4a8.6 8.6 0 017.4 4.3"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 00-5 5L4 17l3 3 5.5-5.5a4 4 0 005-5l-2.5 2.5-2.5-2.5z"/></symbol>
+  <symbol id="i-compress" viewBox="0 0 24 24"><path d="M4 5h16M4 19h16M9 9l3-3 3 3M12 6v12M9 15l3 3 3-3"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.5 8.5 0 019.8 4 8.5 8.5 0 1020 14.2z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v11M7.5 10.5L12 15l4.5-4.5M4 19h16"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5l12 7.5-12 7.5z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+</svg>
+
+<!-- 灯箱 -->
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+  <div class="lb-backdrop"></div>
+  <div class="lb-toolbar">
+    <span class="lb-title" id="lbTitle"></span>
+    <span class="lb-actions">
+      <button id="lbMotion" class="hidden lb-ico" data-i18n="Play motion photo" data-i18n-title="Play motion photo" data-i18n-aria="Play motion photo" title="播放动态照片" aria-label="播放动态照片"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M7 4.5l12 7.5-12 7.5z"/></svg></button>
+      <button id="lbInfo" class="lb-ico" data-i18n="Photo Info (I)" data-i18n-title="Photo Info (I)" title="照片信息 (I)" data-i18n-aria="Photo Info (I)" aria-label="照片信息 (I)" aria-expanded="false"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r="0.9" fill="currentColor" stroke="none"/></svg></button>
+      <button id="lbZoom" class="lb-ico" data-i18n="Zoom to fill" data-i18n-title="Zoom to fill" title="放大到最大" data-i18n-aria="Zoom to fill" aria-label="放大到最大"><svg class="zoom-in" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M10.5 7.5v6M7.5 10.5h6"/></svg><svg class="zoom-out" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M7.5 10.5h6"/></svg></button>
+      <a id="lbDownload" class="lb-ico" href="#" download data-i18n="Download original" data-i18n-title="Download original" title="下载原图" data-i18n-aria="Download original" aria-label="下载原图"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M12 3v11M7.5 10.5L12 15l4.5-4.5M4 19h16"/></svg></a>
+      <button id="lbFav" class="lb-fav" data-i18n="Favorite" data-i18n-title="Favorite" title="收藏" data-i18n-aria="Favorite" aria-label="收藏"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
+      <button id="lbTrash" class="lb-ico hidden" data-i18n="Move to trash" data-i18n-title="Move to trash" title="移入回收站" data-i18n-aria="Move to trash" aria-label="移入回收站"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
+      <button id="lbClose" class="lb-ico" data-i18n="Close (Esc)" data-i18n-title="Close (Esc)" title="关闭 (Esc)" data-i18n-aria="Close (Esc)" aria-label="关闭 (Esc)"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg></button>
+    </span>
+  </div>
+  <div class="lb-main">
+    <div class="lb-body">
+      <button class="lb-nav prev lb-ico" id="lbPrev" data-i18n="Previous photo (Left)" data-i18n-title="Previous photo (Left)" title="上一张 (←)" data-i18n-aria="Previous photo (Left)" aria-label="上一张 (←)"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <div class="lb-media" id="lbMedia"></div>
+      <button class="lb-nav next lb-ico" id="lbNext" data-i18n="Next photo (Right)" data-i18n-title="Next photo (Right)" title="下一张 (→)" data-i18n-aria="Next photo (Right)" aria-label="下一张 (→)"><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+    </div>
+    <aside id="infoPanel" class="info-panel hidden" data-i18n="Photo information" data-i18n-aria="Photo information" aria-label="照片信息">
+      <div class="info-head">
+        <button id="infoBack" data-i18n="Collapse info (I)" data-i18n-title="Collapse info (I)" title="收起信息 (I)">›</button>
+        <h3 data-i18n="Information">信息</h3>
+        <span id="infoLoading" class="info-loading hidden" data-i18n="Reading...">读取中…</span>
+      </div>
+      <div class="info-scroll">
+        <div class="info-title" id="infoTitle"></div>
+        <div class="info-section" id="infoRowFile">
+          <svg class="info-ico"><use href="#i-image"/></svg>
+          <div class="info-text">
+            <div class="info-primary" id="infoFile"></div>
+            <div class="info-secondary" id="infoFileSub"></div>
+          </div>
+        </div>
+        <div class="info-section" id="infoRowTime">
+          <svg class="info-ico"><use href="#i-clock"/></svg>
+          <div class="info-text">
+            <div class="info-primary" id="infoTime"></div>
+            <div class="info-secondary" id="infoTimeSub"></div>
+          </div>
+        </div>
+        <div class="info-section" id="infoRowCamera">
+          <svg class="info-ico"><use href="#i-camera"/></svg>
+          <div class="info-text">
+            <div class="info-primary" id="infoCamera"></div>
+            <div class="info-secondary" id="infoCameraSub"></div>
+          </div>
+        </div>
+        <div class="info-section" id="infoRowLens">
+          <svg class="info-ico"><use href="#i-aperture"/></svg>
+          <div class="info-text">
+            <div class="info-primary" id="infoLens"></div>
+            <div class="info-secondary" id="infoLensSub"></div>
+          </div>
+        </div>
+        <div class="info-section" id="infoRowPlace">
+          <svg class="info-ico"><use href="#i-pin"/></svg>
+          <div class="info-text">
+            <div class="info-primary" id="infoPlace"></div>
+            <div class="info-secondary" id="infoPlaceSub"></div>
+          </div>
+        </div>
+        <div class="info-foot" data-i18n="EXIF extracted by the generator and cached statically - places from offline GeoNames data">EXIF 由生成器提取并静态缓存 · 地点由离线 GeoNames 数据生成</div>
+      </div>
+    </aside>
+  </div>
+  <div class="lb-meta" id="lbMeta"></div>
+</div>
+
+<div id="mapWrap" class="map-wrap hidden">
+  <div id="mapBase"></div>
+  <div class="map-canvas" id="mapCanvas"></div>
+  <div class="map-controls">
+    <button id="mapZoomIn">+</button>
+    <button id="mapZoomOut">−</button>
+    <span id="mapZoomLabel">z3</span>
+  </div>
+  <div class="map-hint" data-i18n="Offline street basemap - drag/scroll/+/- to zoom - number in circle is photo count, click to view photos">离线街道底图 · 拖动/滚轮/加减号缩放 · 圆圈内为照片张数，点击看照片</div>
+</div>
+
+<script src="vendor/maplibre-gl.js?v=20261219o"></script>
+<script src="vendor/pmtiles.js?v=20261219o"></script>
+<script src="i18n.js?v=20261221m"></script>
+<script src="app.js?v=20261222d"></script>
+</body>
+</html>

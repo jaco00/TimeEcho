@@ -1,0 +1,3457 @@
+/* TimeEcho 前端：零依赖，DataView 读 layout.bin，justified 照片墙，分级地图聚合 */
+(() => {
+  'use strict';
+
+  const REC = 40;
+  const FLAG = { VIDEO: 1, GPS: 2, FAV: 4, PAIRED: 8, LIVE: 16 };
+  let TARGET_H = 300;        // 行高上限 CSS px；启动时由 /data/ui.json 读 config.json 的 thumb.target_row_height
+  const MIN_H = 170;         // 窄屏最小行高，避免手机上仍按大屏尺寸铺图
+  const WIDE_REF = 1600;     // 内容宽度达到该值时行高为 TARGET_H
+  const GAP = 3;
+  const TOLERANCE = 0.5;     // 行高浮动 ±50%
+  const CAP_H = 28;          // 图下信息条高度；跟随「显示图片信息」开关，各缩放档均显示
+  const HEAD_H = 38;         // .group-head 固定高度，预计算分组位置用
+  const GROUP_GAP = 26;      // .group 的 margin-bottom
+  const TOPBAR_H = 58;       // 顶栏高度，年份条/分组头都贴在它下面
+
+  // 预计算的 g.y 是相对 stage 顶部的；普通视图 stage 紧跟顶栏，标签页上方还有一整块标签面板。
+  // 返回这段额外高度，让年份条和虚拟滚动在标签页也对得上；普通视图返回 0，行为不变。
+  function wallOriginShift() {
+    const top = stage.getBoundingClientRect().top + window.scrollY;
+    return Math.max(0, top - TOPBAR_H);
+  }
+
+  const state = {
+    view: 'timeline',
+    items: [],          // 按 layout.bin 顺序（时间倒序）存，数组下标 ≠ id
+    byId: null,         // Map<id, item>：按真实 id 取记录，凡用 id 索引都走这里
+    strings: null,
+    videos: [],         // 视频墙：生成器产出的真视频列表（排除动态图），按时间倒序
+    groups: [],         // 当前视图分组 [{label,count,items}]
+    query: '',
+    albumFilter: 0,
+    current: [],        // 当前可见 rows 的扁平列表（灯箱导航用）
+    mapZoom: 6,
+    mapData: null,
+    favSet: new Set(),
+    ui: null,            // {zoom_levels, default_zoom, target_row_height}，来自 config.json
+    zoom: 100,           // 照片墙缩放档位（百分比）
+    cap: true,           // 是否显示图下信息（顶栏开关，localStorage 记忆）
+    rail: null,          // 右侧年份拖动条的刻度索引 {H,total,offsets,years}
+    wall: null,          // 虚拟滚动的预计算布局 {groups:[{label,rows,y,h,count}],totalH,width,topPad}
+    exif: null,          // 静态 exif.json 的 items 数组（下标=照片 id），首次点 Info 时懒加载
+    deleted: new Set(),  // 回收站里的 rel 相对路径（稳定主键，重建相册后依然对得上）
+    trashItems: [],      // 回收站虚拟 item（来自 /api/admin/trash-list，按 rel）
+    covers: {},          // 相册名 -> 原图相对路径（来自 /data/cover.json，手动封面）
+    admin: false,        // 是否已进入管理模式
+    adminEnabled: false, // 服务端是否设置了管理密码
+    selected: new Set(), // 管理模式选中的 id
+    lastAnchor: null,    // Shift 连选的起点 id
+    tags: [],            // 有照片的标签 [{id,name,count}]，来自 /api/tags
+    tagId: '',           // 当前选中的标签 id
+    tagRels: null,       // 当前标签的 rel 数组（稳定主键）
+    tagLoaded: false,    // 标签清单是否已拉取过
+    dirPath: '',         // 当前目录相对路径（''=根），按 rel 的前缀目录切分
+    dirTree: null,       // 目录树：从 items 的 rel 现场构建，节点含子目录与直属照片
+    dirFlat: false,      // 目录页是否平铺显示全部子目录（带封面）；收起后按层级浏览
+  };
+  const TAG_ICO = {
+    people: 'i-tag-person', portrait: 'i-tag-person', child: 'i-tag-person', group: 'i-tag-person',
+    animal: 'i-tag-animal', macro: 'i-tag-animal',
+    landscape: 'i-tag-nature', sea: 'i-tag-nature', mountain: 'i-tag-nature', sky: 'i-tag-nature',
+    water: 'i-tag-nature', panorama: 'i-tag-pano',
+    city: 'i-tag-city', building: 'i-tag-city', street: 'i-tag-city',
+    food: 'i-tag-food', id: 'i-tag-doc', document: 'i-tag-doc', screenshot: 'i-tag-doc',
+    receipt: 'i-tag-doc', oldphoto: 'i-tag-old',
+  };
+  let relToId = null;    // rel -> id：按稳定 rel 找照片，重建后依然对得上
+  const importTool = { cap: null, status: null, events: [], timer: null, pollMs: 0,
+    pending: false, pendingTask: null, albumStale: false,
+    runtime: null, rtKind: null, rtTimer: null, rtStatus: null, rtEvents: [] };
+  const IMPORT_STAGES = ['扫描', '解析 EXIF / GPS', '生成缩略图', '写入索引', '完成'];
+  const CLASSIFY_STAGES = ['扫描缩略图', '加载模型', '分类中', '写入清单', '完成'];
+  const classifyTask = () => ($('#impTask')?.value === 'classify');
+
+  // 分类进度和转码一样按目标目录持久化：状态文件写在 <相册>/.cache/tools/，
+  // 页面重开直接从该文件回显；localStorage 只记「本浏览器启动过的最后一次」。
+  const CLS_JOB_KEY = 'pa_cls_job';
+  function rememberClsJob(started, source) {
+    try {
+      localStorage.setItem(CLS_JOB_KEY,
+        JSON.stringify({ started: Number(started) || 0, source: source || '' }));
+    } catch (_) { /* 隐私模式下不记忆，不影响运行 */ }
+  }
+  function myLastClsJob() {
+    try { return JSON.parse(localStorage.getItem(CLS_JOB_KEY) || 'null'); }
+    catch (_) { return null; }
+  }
+  function isMyClsJob(st) {
+    if (!st || !st.started) return false;
+    const j = myLastClsJob();
+    if (!j || !j.started) return false;
+    if (j.source && st.source && j.source !== st.source) return false;
+    return Math.abs(Number(st.started) - Number(j.started)) <= 10;
+  }
+
+  const $ = (sel) => document.querySelector(sel);
+  const stage = $('#stage');
+  const importPanel = $('#importPanel');
+  const compressPanel = $('#compressPanel');
+  const counter = $('#counter');
+  const capTools = $('#capTools');
+  const capToggle = $('#capToggle');
+  const lightbox = $('#lightbox');
+  const mapWrap = $('#mapWrap');
+  const selBar = $('#selBar');
+
+  function thumbURL(id) {
+    // 回收站虚拟 item：原图已不在 layout 里，缩略图走服务端现场生成接口（按 rel）。
+    const vi = state.byId?.get(id);
+    if (vi && vi.virtual && vi.thumbUrl) return vi.thumbUrl;
+    const t = state.strings.thumbs[id];
+    if (!t) return '';
+    // 版本号来自生成器指纹：缩略图尺寸/质量变了 URL 就变，
+    // 浏览器不会再拿 max-age 缓存的旧小图冒充新图（照片墙发虚的根因）。
+    const v = state.strings.thumb_version || '';
+    return `/thumb/${encodeURI(t)}${v ? '?v=' + v : ''}`;
+  }
+  // 手动封面：cover.json 里存原图相对路径，mirror 布局下缩略图 = 去扩展名 + .webp。
+  // 用 strings.thumbs 里的现成路径更稳（兼容将来换 hashed 布局）。
+  function coverURL(name, fallbackId) {
+    const rel = state.covers[name];
+    if (rel) {
+      const stem = rel.replace(/\\/g, '/').replace(/\.[^.]+$/, '');
+      const paths = state.strings.paths || [];
+      for (let i = 0; i < paths.length; i++) {
+        if (typeof paths[i] === 'string' && paths[i].replace(/\.[^.]+$/, '') === stem) {
+          const t = state.strings.thumbs[i];
+          if (t) return `/thumb/${encodeURI(t)}${state.strings.thumb_version ? '?v=' + state.strings.thumb_version : ''}`;
+        }
+      }
+    }
+    return fallbackId ? thumbURL(fallbackId) : '';
+  }
+
+  function photoURL(id) {
+    const vi = state.byId?.get(id);
+    if (vi && vi.virtual && vi.photoUrl) return vi.photoUrl;
+    const p = state.strings.paths[id];
+    return `/photos/${p.split('/').map(encodeURIComponent).join('/')}`;
+  }
+  function videoURL(rel) {
+    if (!rel) return '';
+    return `/photos/${rel.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
+  // ---------- 磁盘占用双色条：绿=相册目录，蓝=盘上其他文件，剩余=空闲 ----------
+  function fmtDisk(b) {
+    const G = 1024 ** 3, T = 1024 ** 4;
+    if (b >= T) return (b / T).toFixed(2) + ' TiB';
+    return (b / G).toFixed(1) + ' GiB';
+  }
+  // ---------- 服务端在线状态：侧栏底部绿点，用 /api/storage 作轻量心跳 ----------
+  function setServerStatus(online) {
+    const el = $('#serverStatus');
+    if (!el) return;
+    el.classList.toggle('offline', !online);
+    el.title = online ? t("Server online") : t("Server offline");
+  }
+  async function loadStorage() {
+    const box = $('#storage');
+    try {
+      const r = await fetch('/api/storage?t=' + Date.now(), { cache: 'no-store' });
+      setServerStatus(r.ok);
+      const d = r.ok ? await r.json() : null;
+      if (!d || !d.ok || !d.total) return;  // 读不到就不显示，绝不影响相册
+      const pct = (b) => Math.max(0, Math.min(100, (b / d.total) * 100));
+      const albumPct = pct(d.album), otherPct = pct(d.other);
+      $('#storageAlbum').style.width = albumPct + '%';
+      const other = $('#storageOther');
+      other.style.left = albumPct + '%';
+      other.style.width = otherPct + '%';
+      $('#storageText').textContent = `${fmtDisk(d.used)} / ${fmtDisk(d.total)} used`;
+      box.title = t("Album {0} (green) - Other files {1} (blue)\\n", fmtDisk(d.album), fmtDisk(d.other))
+                + t("Used {0} / Total {1} - Free {2}", fmtDisk(d.used), fmtDisk(d.total), fmtDisk(d.free));
+    } catch (_) { setServerStatus(false); /* 磁盘 API 失败时保持隐藏，不影响主流程 */ }
+  }
+
+  // ---------- 加载 ----------
+  async function load() {
+    loadStorage();  // 与照片元数据并行，各自容错
+    setInterval(loadStorage, 60000);  // 60s 心跳：刷新磁盘占用并更新在线圆点
+    try {
+      const [binRes, strRes, albRes, uiRes, vidRes] = await Promise.all([
+        fetch(`/data/layout.bin?t=${Date.now()}`),
+        fetch(`/data/strings.json?t=${Date.now()}`),
+        fetch(`/data/albums.json?t=${Date.now()}`),
+        fetch(`/data/ui.json?t=${Date.now()}`),
+        fetch(`/data/videos.json?t=${Date.now()}`),
+      ]);
+      // 回收站清单与服务端管理状态：缺失时按空处理，不影响相册正常浏览。
+      try {
+        const delRes = await fetch(`/data/delete.json?t=${Date.now()}`);
+        if (delRes.ok) {
+          const del = await delRes.json();
+          // rel 是稳定主键：重建相册后 id 会漂移，绝不能用 id 判断被删状态。
+          state.deleted = new Set((del.items || [])
+            .map((x) => (typeof x.rel === 'string' ? x.rel.replace(/\\/g, '/') : ''))
+            .filter(Boolean));
+        }
+      } catch (_) { state.deleted = new Set(); }
+      // 手动封面：cover.json 缺失时按空处理，相册回退到生成时的默认封面。
+      try {
+        const covRes = await fetch(`/data/cover.json?t=${Date.now()}`);
+        if (covRes.ok) {
+          const cov = await covRes.json();
+          state.covers = (cov && typeof cov.albums === 'object' && cov.albums) || {};
+        }
+      } catch (_) { state.covers = {}; }
+      if (!binRes.ok) throw new Error('layout.bin HTTP ' + binRes.status);
+      const buf = await binRes.arrayBuffer();
+      state.strings = await strRes.json();
+      state.albums = (await albRes.json()).albums;
+      // UI 参数由 serve.py 直接读 config.json 提供，改配置刷新页面就生效，不用重跑生成器。
+      try {
+        state.ui = uiRes.ok ? await uiRes.json() : null;
+      } catch (_) { state.ui = null; }
+      state.ui = state.ui || { zoom_levels: [100, 80, 60], default_zoom: 100, target_row_height: 300 };
+      TARGET_H = Math.max(80, Number(state.ui.target_row_height) || 300);
+      const savedZoom = Number(localStorage.getItem('pa_zoom'));
+      state.zoom = state.ui.zoom_levels.includes(savedZoom) ? savedZoom : state.ui.default_zoom;
+      const savedCap = localStorage.getItem('pa_caption');
+      state.cap = savedCap === null ? true : savedCap === '1';
+      syncCapToggle();
+      buildZoomBar();
+      capToggle.addEventListener('click', () => {
+        state.cap = !state.cap;
+        syncCapToggle();
+        localStorage.setItem('pa_caption', state.cap ? '1' : '0');
+        document.body.classList.toggle('cap-on', state.cap);
+        if (!state.wall || !state.wall.groups.length) return;
+        // 记住顶部可见分组，重算高度后把滚动位置对齐到同一分组，避免内容跳动。
+        const anchor = groupIndexAt(window.scrollY);
+        const anchorY = state.wall.groups[anchor].y;
+        reflowWallHeights();
+        applyWallHeights();          // 同步 spacer 高度、可见图块高度与分组位置
+        const newY = state.wall.groups[anchor].y;
+        window.scrollTo(0, Math.max(0, window.scrollY + (newY - anchorY)));
+        if (state.rail) buildRail();
+      });
+
+      const dv = new DataView(buf);
+      const count = Math.floor(buf.byteLength / REC);
+      const items = [];
+      for (let k = 0; k < count; k++) {
+        const o = k * REC;
+        const id = dv.getUint32(o, true);
+        const ts = dv.getUint32(o + 4, true);
+        const w = dv.getUint16(o + 8, true);
+        const h = dv.getUint16(o + 10, true);
+        const albumId = dv.getUint16(o + 12, true);
+        const placeId = dv.getUint16(o + 14, true);
+        const camId = dv.getUint16(o + 16, true);
+        // schema v2：thumbId 由 u16 扩成 u32（5 万+照片 id 会超 65535），
+        // 记录仍 40 字节；thumbId 之后各字段偏移整体后移 2 字节。
+        const thumbId = dv.getUint32(o + 18, true);
+        const size = dv.getUint32(o + 22, true);
+        const lat = dv.getFloat32(o + 26, true);
+        const lon = dv.getFloat32(o + 30, true);
+        const flags = dv.getUint8(o + 34);
+        const date = ts ? new Date(ts * 1000) : null;
+        const day = date ? date.toISOString().slice(0, 10) : '未知日期';
+        const geo = state.strings.geoPlaces?.[placeId] || null;
+        const placeText = state.strings.places[placeId] || '';
+        items.push({
+          k, id, ts, w, h, albumId, placeId, camId, thumbId, size, lat, lon, flags, day,
+          name: state.strings.names[id] || '',
+          src: state.strings.paths[id] || '',
+          thumb: state.strings.thumbs[thumbId] || state.strings.thumbs[id] || '',
+          place: geo?.zh || placeText,
+          placeGeo: geo,
+          searchPlace: [geo?.zh, geo?.en, geo?.zh_full, geo?.en_full, placeText].filter(Boolean).join(' '),
+          camera: state.strings.cameras[camId] || '',
+          album: state.strings.albums[albumId] || '',
+          isVideo: !!(flags & FLAG.VIDEO),
+          isLive: !!(flags & FLAG.LIVE),
+          liveVideo: state.strings.liveVideos?.[id] || '',
+          duration: state.strings.durations?.[id] || 0,
+          hasGps: !!(flags & FLAG.GPS),
+          fav: !!(flags & FLAG.FAV),
+        });
+      }
+      state.items = items;
+      // id → item 映射：layout.bin 按时间倒序存，数组下标 ≠ 真实 id。
+      // 凡是用 id 取记录（选中项、封面、大小统计）都必须走它，不能用 state.items[id]。
+      state.byId = new Map(items.map((it) => [it.id, it]));
+      // rel -> id：标签清单存的是稳定相对路径，重建相册后 id 会漂移但 rel 不变。
+      relToId = new Map(items.map((it) => [it.src, it.id]));
+      // 视频墙列表由生成器产出（videos.json，真视频且排除动态图），按 id 映射回完整 item，
+      // 这样缩略图/原图/灯箱/选中全部复用现有逻辑；缺文件时降级为空，不影响照片墙。
+      try {
+        const vd = vidRes.ok ? await vidRes.json() : { items: [] };
+        state.videos = (vd.items || []).map((v) => state.byId.get(v.id)).filter(Boolean);
+      } catch (_) { state.videos = []; }
+      await loadFavorites();
+
+      // 服务端已有有效 Cookie 时恢复管理模式（刷新页面不丢失）
+      try {
+        const ses = await fetch('/api/admin/session', {method: 'POST', credentials: 'same-origin'})
+          .then((r) => r.json());
+        state.admin = !!(ses.ok && ses.authed);
+        state.adminEnabled = !!ses.enabled;
+      } catch (_) {}
+      loadToolCapabilities();  // 导入工具能力检测与相册元数据并行，失败只置灰工具入口
+      $('#loading').classList.add('hidden');
+      syncAdminUI();
+      render();
+    } catch (e) {
+      $('#loading').innerHTML = `<div style="color:#ff8a8a">${t("Load failed: ") + e.message}</div>`;
+      console.error(e);
+    }
+  }
+
+  // ---------- 管理模式 ----------
+  async function api(path, body) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    try { return await res.json(); } catch (_) { return { ok: false, error: 'HTTP ' + res.status }; }
+  }
+
+  function refreshDeleted() {
+    return fetch(`/data/delete.json?t=${Date.now()}`).then((r) => r.json()).then((del) => {
+      state.deleted = new Set((del.items || [])
+        .map((x) => (typeof x.rel === 'string' ? x.rel.replace(/\\/g, '/') : ''))
+        .filter(Boolean));
+    }).catch(() => {});
+  }
+
+  function syncSelBar() {
+    const n = state.selected.size;
+    const trash = state.view === 'trash';
+    $('#selCount').textContent = t("Selected {0}", n);
+    let bytes = 0;
+    if (n) for (const id of state.selected) bytes += state.byId?.get(id)?.size || 0;
+    $('#selSize').textContent = bytes ? '· ' + fmtSize(bytes) : '';
+    $('#selRecycle').classList.toggle('hidden', trash);
+    $('#selRestore').classList.toggle('hidden', !trash);
+    // 设为封面：管理模式在相册内、恰好选中一张时可用。
+    const inAlbum = state.view === 'albums' && state.albumFilter > 0;
+    $('#selCover').classList.toggle('hidden', !(state.admin && inAlbum && n === 1));
+    selBar.classList.toggle('hidden', !state.admin || !n);
+  }
+
+  function toggleSelect(id, ev) {
+    if (!state.admin) return;
+    if (ev && ev.shiftKey && state.lastAnchor != null) {
+      const list = filtered().map((it) => it.id);
+      const a = list.indexOf(state.lastAnchor);
+      const b = list.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) state.selected.add(list[i]);
+      }
+    } else if (state.selected.has(id)) {
+      state.selected.delete(id);
+    } else {
+      state.selected.add(id);
+    }
+    state.lastAnchor = id;
+    syncSelBar();
+    refreshTileSelection();  // 只更新已绘制图块，不重建整个照片墙
+  }
+
+  function clearSelection() {
+    state.selected.clear();
+    state.lastAnchor = null;
+    syncSelBar();
+    stage.querySelectorAll('.tile.selected').forEach((el) => el.classList.remove('selected'));
+    syncGroupBoxes();
+  }
+
+  // 锁头状态：管理模式下开锁，退出后合上；必须跟着 state.admin 实时同步
+  function syncAdminButton() {
+    const btn = $('#adminBtn');
+    document.body.classList.toggle('admin-mode', state.admin);
+    btn.textContent = (state.admin ? '🔓 ' : '🔒 ') + t("Admin");
+    btn.title = state.admin ? t("Exit Admin Mode") : t("Admin Mode - password required");
+    btn.setAttribute('aria-pressed', state.admin ? 'true' : 'false');
+  }
+
+  function syncAdminUI() {
+    syncAdminButton();
+    $('#trashTab').classList.toggle('hidden', !state.admin);
+    syncLbTrash();
+    if (!state.admin) {
+      clearSelection();
+      selBar.classList.add('hidden');
+      if (state.view === 'trash') switchView('timeline');
+    } else {
+      selBar.classList.remove('hidden');
+      syncSelBar();
+    }
+  }
+
+  function switchView(view) {
+    state.view = view;
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+    clearSelection();
+    render();
+  }
+
+  function showAdminModal() {
+    if (state.admin) {
+      // 已登录则直接退出
+      doLogout();
+      return;
+    }
+    $('#adminModal').classList.remove('hidden');
+    $('#adminPwd').value = '';
+    $('#adminMsg').textContent = '';
+    $('#adminModalDesc').textContent = state.adminEnabled
+      ? t("Enter the admin password to select photos, download in bulk, or move them to trash.")
+      : t("Server has no admin password set. Run python initalbum.py in a Windows terminal first.");
+    $('#adminPwd').focus();
+  }
+
+  async function doLogin() {
+    const pwd = $('#adminPwd').value;
+    if (!pwd) { $('#adminMsg').textContent = t("Please enter password"); return; }
+    $('#adminSubmit').disabled = true;
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({password: pwd}), credentials: 'same-origin',
+      });
+      const obj = await res.json();
+      if (!obj.ok) { $('#adminMsg').textContent = obj.error || t("Login failed"); return; }
+      state.admin = true;
+      $('#adminModal').classList.add('hidden');
+      syncAdminButton();
+      selBar.classList.remove('hidden');
+      $('#trashTab').classList.remove('hidden');
+      syncLbTrash();
+      if (importTool.pending) {
+        importTool.pending = false;
+        const pendingTask = importTool.pendingTask;
+        importTool.pendingTask = null;
+        switchView('import');
+        if (pendingTask === 'classify') { $('#impTask').value = 'classify'; applyImportTask(true); }
+      } else { renderImportNotice(); render(); }
+    } catch (e) {
+      $('#adminMsg').textContent = t("Request failed: ") + e;
+    } finally {
+      $('#adminSubmit').disabled = false;
+    }
+  }
+
+  async function doLogout() {
+    try {
+      await fetch('/api/admin/logout', {method: 'POST', credentials: 'same-origin'});
+    } catch (_) {}
+    state.admin = false;
+    syncAdminButton();
+    clearSelection();
+    selBar.classList.add('hidden');
+    $('#trashTab').classList.add('hidden');
+    syncLbTrash();
+    if (state.view === 'trash') switchView('timeline'); else render();
+    renderImportNotice();
+  }
+
+  function refreshTileSelection() {
+    document.querySelectorAll('.tile').forEach((el) => {
+      const id = Number(el.dataset.id);
+      el.classList.toggle('selected', state.selected.has(id));
+    });
+    syncGroupBoxes();
+  }
+
+  // 同步所有分组圆圈的三态：全选(实心勾) / 部分选中(实心勾但弱化) / 未选(空心)。
+  // 按每组的 id 列表判断；拖拽渲染的 DOM 只在视口附近，这里按数据算、不依赖已绘制图块。
+  function syncGroupBoxes() {
+    if (!state.wall || !state.wall.space) return;
+    const secs = state.wall.space.children;
+    state.wall.groups.forEach((g, gi) => {
+      const box = secs[gi]?.querySelector('.grp-sel');
+      if (!box) return;
+      const ids = g.rows.flat().map((t) => t.it.id);
+      const n = ids.reduce((acc, id) => acc + (state.selected.has(id) ? 1 : 0), 0);
+      box.classList.toggle('on', n > 0 && n === ids.length);
+      box.classList.toggle('partial', n > 0 && n < ids.length);
+    });
+  }
+
+  // 点分组圆圈：全选该天所有照片；若已全选则全部取消。
+  function toggleGroup(gi) {
+    if (!state.admin) return;
+    const g = state.wall?.groups?.[gi];
+    if (!g) return;
+    const ids = g.rows.flat().map((t) => t.it.id);
+    const allOn = ids.length > 0 && ids.every((id) => state.selected.has(id));
+    for (const id of ids) {
+      if (allOn) state.selected.delete(id);
+      else state.selected.add(id);
+    }
+    state.lastAnchor = null;
+    syncSelBar();
+    refreshTileSelection();
+  }
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body), credentials: 'same-origin',
+    });
+    return await res.json();
+  }
+
+  async function doSetCover() {
+    if (!state.admin || state.view !== 'albums' || state.albumFilter <= 0) return;
+    const ids = [...state.selected];
+    if (ids.length !== 1) return;
+    const it = state.byId?.get(ids[0]);
+    const album = state.albums[state.albumFilter];
+    if (!it || !album) return;
+    try {
+      const obj = await apiPost('/api/admin/cover', {album: album.name, rel: it.src});
+      if (!obj.ok) { alert(obj.error || t("Setup failed")); return; }
+      state.covers[album.name] = it.src;
+      clearSelection();
+      alert(t("Cover of {0} set to the selected photo. It will be fixed after the next generation.", album.name));
+    } catch (e) { alert(t("Request failed: ") + e); }
+  }
+
+  async function doRecycle() {
+    const ids = [...state.selected].filter((id) => !state.deleted.has(state.byId?.get(id)?.src));
+    if (!ids.length) return;
+    if (!confirm(t("Move {0} selected photos to trash? Originals and thumbnails move together into .albumdata/recyclebin under the album folder; metadata is kept.", ids.length))) return;
+    try {
+      // rel 是稳定主键：删除按 rel 传，重建相册后也不会错位。
+      const rels = ids.map((id) => state.byId?.get(id)?.src).filter(Boolean);
+      const obj = await apiPost('/api/admin/recycle', {rels, ids});
+      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      for (const rel of obj.moved || []) state.deleted.add(rel.replace(/\\/g, '/'));
+      state.dirTree = null;   // 数量与封面按当前未删除集合重建
+      clearSelection();
+      render();
+      alert(t("Moved {0} photos to trash{1}.", obj.moved.length, obj.missing.length ? `, ${obj.missing.length} failed` : ''));
+    } catch (e) { alert(t("Request failed: ") + e); }
+  }
+
+  async function doRestore() {
+    const ids = [...state.selected];
+    if (!ids.length) return;
+    if (!confirm(t("Restore {0} selected photos?", ids.length))) return;
+    try {
+      // 垃圾站虚拟 item 的 id 就是 rel，恢复按 rel 传，重建后依然对得上。
+      const obj = await apiPost('/api/admin/restore', {rels: ids, ids: []});
+      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      for (const rel of obj.restored || []) state.deleted.delete(rel.replace(/\\/g, '/'));
+      state.dirTree = null;   // 恢复后目录数量/封面要重新计入
+      clearSelection();
+      await loadTrash();
+      render();
+      alert(t("Restored {0} photos.", obj.restored.length));
+    } catch (e) { alert(t("Request failed: ") + e); }
+  }
+
+  async function doDownload() {
+    const ids = [...state.selected];
+    if (!ids.length) return;
+    const btn = $('#selDownload');
+    btn.disabled = true;
+    btn.textContent = t("Packaging...");
+    try {
+      const res = await fetch('/api/admin/download', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ids}), credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        const obj = await res.json().catch(() => ({}));
+        throw new Error(obj.error || ('HTTP ' + res.status));
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = /filename\*=UTF-8''([^;]+)/.exec(cd);
+      const name = m ? decodeURIComponent(m[1]) : 'TimeEcho.zip';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    } catch (e) { alert(t("Download failed: ") + e); }
+    finally { btn.disabled = false; btn.textContent = t("Download as ZIP"); }
+  }
+
+  async function loadTrash() {
+    // 回收站清单来自服务端扫描 recyclebin + delete.json，按 rel 组织，
+    // 完全不依赖 layout 的 id——重建相册后依然能显示被删照片。
+    try {
+      const res = await fetch('/api/admin/trash-list', {cache: 'no-store', credentials: 'same-origin'});
+      if (res.status === 401) { state.trashItems = []; return; }
+      const obj = res.ok ? await res.json() : {items: []};
+      const rels = new Set();
+      const virtual = (obj.items || []).map((d) => {
+        const rel = String(d.rel || '').replace(/\\/g, '/');
+        rels.add(rel);
+        return {
+          id: rel,                 // 虚拟 item 用 rel 作稳定 id
+          rel, src: rel,
+          name: d.name || rel.split('/').pop(),
+          w: d.w || 400, h: d.h || 300,
+          size: d.size || 0,
+          ts: d.deleted_at ? Math.floor(Date.parse(d.deleted_at) / 1000) : 0,
+          day: d.day || '',
+          camera: '', place: '', placeGeo: {},
+          isVideo: false, fav: false, favSet: false,
+          virtual: true,
+          thumbUrl: d.thumb || '',
+          photoUrl: '/api/admin/trash-photo?rel=' + encodeURIComponent(rel),
+        };
+      });
+      // 虚拟 item 注册进 byId，供灯箱/选中/URL 解析使用。
+      if (!state.byId) state.byId = new Map();
+      for (const it of virtual) state.byId.set(it.id, it);
+      state.trashItems = virtual;
+      state.deleted = rels;
+    } catch (_) { state.trashItems = []; }
+  }
+
+  // ---------- 过滤 & 分组 ----------
+  function filtered() {
+    // 回收站视图用独立数据源（虚拟 item，按 rel），不再从 layout 按 id 过滤——
+    // 被删照片重建后已从 layout 消失，只能由服务端扫描 recyclebin 提供。
+    if (state.view === 'trash') return state.trashItems || [];
+    // 标签视图用当前标签的 rel 映射回的 item（稳定主键，重建后依然对得上）。
+    if (state.view === 'tags') {
+      const list = tagItems().filter((it) => !state.deleted.has(it.src));
+      const q = state.query.trim().toLowerCase();
+      if (!q) return list;
+      return list.filter((it) =>
+        [it.name, it.src, it.searchPlace || it.place, it.camera, it.album].some((s) => s.toLowerCase().includes(q))
+      );
+    }
+    // 视频视图用生成器产出的视频列表（真视频、非动态图），其余视图用全部照片。
+    let list = state.view === 'videos' ? state.videos : state.items;
+    // 正常视图隐藏 rel 在回收站里的照片（rel 稳定，重建后依然对得上）。
+    list = list.filter((it) => !state.deleted.has(it.src));
+    if (state.view === 'albums') {
+      list = list.filter((it) => it.albumId === state.albumFilter);
+    } else if (state.view === 'favorites') {
+      list = list.filter((it) => state.favSet.has(it.src));
+    }
+    const q = state.query.trim().toLowerCase();
+    if (q) {
+      list = list.filter((it) =>
+        [it.name, it.src, it.searchPlace || it.place, it.camera, it.album].some((s) => s.toLowerCase().includes(q))
+      );
+    }
+    return list;
+  }
+
+  function groupItems(list) {
+    // 日期倒序；无日期的「未知日期」统一沉到最后，不因为中文字符排序跑到最前面。
+    const byDateDesc = (a, b) => {
+      if (a[0] === '未知日期') return 1;
+      if (b[0] === '未知日期') return -1;
+      return a[0] < b[0] ? 1 : -1;
+    };
+    if (state.view === 'albums') return [{ label: state.albums[state.albumFilter]?.name || t("Albums"), items: list }];
+    // 视频墙按月分组：视频稀疏，按天会出现几百个只有 1 个视频的组，按月更紧凑。
+    if (state.view === 'videos') {
+      const vmap = new Map();
+      for (const it of list) {
+        const month = it.day && it.day.length >= 7 ? it.day.slice(0, 7) : '未知日期';
+        if (!vmap.has(month)) vmap.set(month, []);
+        vmap.get(month).push(it);
+      }
+      return [...vmap.entries()]
+        .sort(byDateDesc)
+        .map(([label, items]) => ({ label, items }));
+    }
+    const map = new Map();
+    for (const it of list) {
+      if (!map.has(it.day)) map.set(it.day, []);
+      map.get(it.day).push(it);
+    }
+    return [...map.entries()]
+      .sort(byDateDesc)
+      .map(([label, items]) => ({ label, items }));
+  }
+
+  // ---------- justified 布局（按天独立，随窗口宽度自适应） ----------
+  // 大屏保持 300px 行高；窗口变窄时按比例缩小行高，
+  // 这样每行图片数量减少、单图也同步变小，不会出现“缩窗后图还占满屏”的观感。
+  function rowHeightFor(width) {
+    if (width <= 0) return TARGET_H;
+    return Math.round(Math.max(MIN_H, Math.min(TARGET_H, (width / WIDE_REF) * TARGET_H)));
+  }
+
+  // 缩放档位：80% 就是基准行高 ×0.8，图块整体缩小，每行容纳更多张。
+  function zoomedHeightFor(width) {
+    return Math.max(90, Math.round(rowHeightFor(width) * state.zoom / 100));
+  }
+
+  function layout(items, width, targetH) {
+    const rows = [];
+    let row = [], arSum = 0;
+    const maxH = targetH * (1 + TOLERANCE);
+    const flush = () => {
+      if (!row.length) return;
+      let h = (width - GAP * (row.length - 1)) / arSum;
+      // 满行也要封顶：超宽图会提前触发换行，使当前行 arSum 偏小、
+      // h 被拉到远超缩略图分辨率。封顶后右侧留白，与 Immich 一致。
+      const capped = h > maxH;
+      if (capped) h = maxH;
+      const avail = Math.max(1, width - GAP * (row.length - 1));
+      const tiles = row.map((it) => {
+        const exact = (it.w / it.h) * h;
+        return { it, w: Math.max(1, Math.floor(exact)), exact, h: Math.round(h) };
+      });
+      // 关键：整数像素必须精确分配完，否则每行四舍五入多出 1~2px，
+      // 几万张照片叠起来就会出现横向滚动条。余数按小数部分从大到小补。
+      if (!capped) {
+        const order = tiles.map((t, i) => ({ i, frac: t.exact - t.w }))
+          .sort((a, b) => b.frac - a.frac);
+        let remain = avail - tiles.reduce((s, t) => s + t.w, 0);
+        for (let k = 0; k < remain && order.length; k++) {
+          tiles[order[k % order.length].i].w += 1;
+        }
+      }
+      rows.push(tiles);
+      row = []; arSum = 0;
+    };
+    for (const it of items) {
+      const ar = (it.w || 1) / (it.h || 1);
+      if (arSum > 0 && arSum + ar > width / targetH + TOLERANCE) flush();
+      row.push(it);
+      arSum += ar;
+    }
+    flush();
+    return rows;
+  }
+
+  // ---------- 虚拟滚动：只绘制视口附近的分组，避免一次性生成 6 万+ DOM ----------
+  // 预计算每个分组的行布局与像素高度/累计 y，年份条也用这套坐标，不再读 DOM offsetTop。
+  const VIRTUAL_PAD = 1.5;   // 视口上下各多绘制 1.5 屏，滚动时来不及白屏
+
+  function cellH() {
+    return state.cap ? CAP_H : 0;
+  }
+
+  function buildWall() {
+    const width = wallWidth();
+    const targetH = zoomedHeightFor(width);
+    state.lastWidth = width;
+    const ch = cellH();
+    const topPad = 10;                    // .stage padding-top
+    let y = topPad;
+    const groups = state.groups.map((g) => {
+      const rows = layout(g.items, width, targetH);
+      const rowH = rows.map((r) => r[0].h + ch);
+      const h = rowH.reduce((a, b) => a + b, 0) + GAP * (rowH.length - 1) + HEAD_H;
+      const out = { label: g.label, rows, rowH, y, h: Math.max(HEAD_H, h), count: g.items.length };
+      y += out.h + GROUP_GAP;
+      return out;
+    });
+    state.wall = { groups, totalH: y, width, ch, topPad };
+    return groups.length;
+  }
+
+  // 只重算每组的高度与累计 y（开关切换时图片随之上移/下移），不重新 layout 行、不重建图块。
+  function reflowWallHeights() {
+    const w = state.wall;
+    if (!w) return;
+    const ch = cellH();
+    let y = w.topPad;
+    for (const g of w.groups) {
+      g.rowH = g.rows.map((r) => r[0].h + ch);
+      g.h = Math.max(HEAD_H, g.rowH.reduce((a, b) => a + b, 0) + GAP * (g.rowH.length - 1) + HEAD_H);
+      g.y = y;
+      y += g.h + GROUP_GAP;
+    }
+    w.totalH = y;
+    w.ch = ch;
+  }
+
+  // 渲染分组外壳：一个 spacer 容器承载总高度，分组用绝对定位放到预计算 y。
+  // 只建外壳（数量约几千），真实图块留给 updateVirtualWall 按视口填充。
+  function mountWallShells() {
+    const space = document.createElement('div');
+    space.className = 'wall-space';
+    space.style.height = state.wall.totalH + 'px';
+    const frag = document.createDocumentFragment();
+    state.wall.groups.forEach((g, gi) => {
+      const sec = document.createElement('section');
+      sec.className = 'group';
+      sec.dataset.day = g.label;
+      sec.style.top = g.y + 'px';
+      const head = document.createElement('div');
+      head.className = 'group-head';
+      // 分组全选圆圈：仅管理模式下显示，悬停标题时淡入并让标题右移。
+      const box = document.createElement('button');
+      box.type = 'button';
+      box.className = 'grp-sel';
+      box.textContent = '✓';
+      box.addEventListener('click', (e) => { e.stopPropagation(); toggleGroup(gi); });
+      const text = document.createElement('div');
+      text.className = 'grp-text';
+      const unit = state.view === 'videos' ? t("items") : t("photos");
+      text.innerHTML = `<h2>${escapeHtml(g.label)}</h2><span>${g.count} ${unit}</span>`;
+      head.appendChild(box);
+      head.appendChild(text);
+      const rowsEl = document.createElement('div');
+      rowsEl.className = 'rows';
+      sec.appendChild(head);
+      sec.appendChild(rowsEl);
+      frag.appendChild(sec);
+    });
+    space.appendChild(frag);
+    stage.replaceChildren(space);
+    state.wall.space = space;
+    state.wall.rendered = new Map();   // group index -> true，标记已填充真实图块
+  }
+
+  // 开关切换后：把新的组 y/高度同步到已存在的 DOM（spacer 高度 + 可见分组位置）。
+  function applyWallHeights() {
+    const w = state.wall;
+    if (!w || !w.space) return;
+    w.space.style.height = w.totalH + 'px';
+    const secs = w.space.children;
+    for (let i = 0; i < w.groups.length; i++) {
+      secs[i].style.top = w.groups[i].y + 'px';
+    }
+    // 已填充的可见图块：重建其行高（图片上移/下移），这是视口附近少量节点。
+    for (const [i, on] of w.rendered) {
+      if (!on) continue;
+      const g = w.groups[i];
+      const rowsEl = secs[i].querySelector('.rows');
+      const rowEls = rowsEl.children;
+      for (let r = 0; r < g.rows.length && r < rowEls.length; r++) {
+        const tiles = rowEls[r].children;
+        for (let c = 0; c < tiles.length; c++) {
+          tiles[c].style.height = (g.rows[r][c].h + cellH()) + 'px';
+        }
+      }
+    }
+  }
+
+  // 按滚动位置填充/回收可见分组的图块。
+  function updateVirtualWall() {
+    const w = state.wall;
+    if (!w || !w.groups.length) return;
+    const sy = window.scrollY, vh = window.innerHeight;
+    const origin = wallOriginShift();
+    const top = sy - VIRTUAL_PAD * vh - origin, bottom = sy + (1 + VIRTUAL_PAD) * vh - origin;
+    const rendered = w.rendered;
+    const secs = w.space.children;
+    for (let i = 0; i < w.groups.length; i++) {
+      const g = w.groups[i];
+      const visible = (g.y + g.h >= top && g.y <= bottom);
+      const isOn = rendered.get(i) === true;
+      if (visible && !isOn) {
+        const rowsEl = secs[i].querySelector('.rows');
+        const frag = document.createDocumentFragment();
+        for (const row of g.rows) {
+          const rowEl = document.createElement('div');
+          rowEl.className = 'row';
+          for (const tile of row) rowEl.appendChild(makeTile(tile));
+          frag.appendChild(rowEl);
+        }
+        rowsEl.replaceChildren(frag);
+        rendered.set(i, true);
+      } else if (!visible && isOn) {
+        secs[i].querySelector('.rows').replaceChildren();
+        rendered.set(i, false);
+      }
+    }
+  }
+
+  function groupIndexAt(y) {
+    const gs = state.wall.groups;
+    let lo = 0, hi = gs.length - 1, ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (gs[mid].y <= y) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ans;
+  }
+
+  // 图片下方信息：窄图 2024 iphone canada；宽图 2024.08 iphone canada/ontario/markham。
+  // 悬停 title 永远是能拼出的最完整版本，文字被省略时也能看全。
+  const capCtx = document.createElement('canvas').getContext('2d');
+  function capWidth(text) {
+    if (!capCtx) return text.length * 6;
+    capCtx.font = '400 11px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
+    return capCtx.measureText(text).width;
+  }
+
+  function shortDevice(camera, src) {
+    const s = ((camera || '') + ' ' + (src || '')).toLowerCase();
+    if (/iphone/.test(s)) return 'iphone';
+    if (/ipad/.test(s)) return 'ipad';
+    if (/huawei|hw-p|\bhw-|\bhw\d/.test(s)) return 'huawei';
+    if (/samsung|sm-[\w-]+|s7 edge/.test(s)) return 'samsung';
+    if (/nikon/.test(s)) return 'nikon';
+    if (/canon/.test(s)) return 'canon';
+    if (/sony/.test(s)) return 'sony';
+    if (/meitu/.test(s)) return 'meitu';
+    if (/apple/.test(s)) return 'apple';
+    const first = (camera || '').trim().split(/\s+/)[0];
+    return first ? first.toLowerCase() : '';
+  }
+
+  function manualCountry(place) {
+    const p = (place || '').toLowerCase();
+    if (/brunswick|新不伦瑞克|markham|万锦|toronto|多伦多|mississauga|密西沙加|ontario|安大略|canada|加拿大/.test(p)) return 'Canada';
+    if (/china|中国|shenzhen|深圳|chengdu|成都|huyanghe|胡杨河/.test(p)) return 'China';
+    return '';
+  }
+
+  // 短地名：按当前界面语言取「国家/省」两级（如 加拿大/安大略 或 Canada/Ontario）。
+  // 照片墙 caption 与灯箱底部行共用，保证两处一致；详情面板仍显示中英双语全名。
+  // 字段名来自生成器写好的 geoPlaces（strings.json），不做运行时翻译。
+  function placeShort(it) {
+    const geo = it.placeGeo || {};
+    const zh = window.I18N && I18N.lang === 'zh';
+    const country = zh ? geo.country_zh : (geo.country_en || manualCountry(it.place));
+    const province = zh ? geo.province_zh : geo.province_en;
+    const parts = [country, province].filter(Boolean);
+    if (parts.length) return parts.join('/');
+    // 没有 geo 数据时退回原始地名（原本就只有中文/原样），不强行翻译。
+    return it.place || '';
+  }
+
+  function captionBase(it) {
+    if (!it.ts) return { full: '' };
+    const d = new Date(it.ts * 1000);
+    const year = String(d.getUTCFullYear());
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const device = shortDevice(it.camera, it.src);
+    const geo = it.placeGeo || {};
+    // 短地名按界面语言取「国家/省」两级；中文界面=加拿大/安大略，英文界面=Canada/Ontario。
+    const place = placeShort(it);
+    const zh = window.I18N && I18N.lang === 'zh';
+    const country = (zh ? (geo.country_zh || '') : (geo.country_en || manualCountry(it.place) || '')).toLowerCase();
+    const city = (geo.en || '').toLowerCase();
+    const size = fmtSize(it.size);
+    const full = [year + '.' + month, device, place, size].filter(Boolean).join(' ');
+    return { year, month, device, country, place, city, size, full };
+  }
+
+  function syncCapToggle() {
+    capToggle.classList.toggle('on', state.cap);
+    capToggle.setAttribute('aria-pressed', state.cap ? 'true' : 'false');
+  }
+
+  function captionData(it, width) {
+    const b = captionBase(it);
+    if (!b.full) return { date: '', rest: '', full: '' };
+    const ym = b.year + '.' + b.month;
+    // 地名统一用按界面语言的两级 place（中文=加拿大/安大略，英文=Canada/Ontario）。
+    const candidates = [
+      [ym, b.device, b.place, b.size].filter(Boolean).join(' '),
+      [ym, b.device, b.country, b.size].filter(Boolean).join(' '),
+      [b.year, b.device, b.country, b.size].filter(Boolean).join(' '),
+      [b.year, b.country, b.size].filter(Boolean).join(' '),
+      [b.year, b.size].filter(Boolean).join(' '),
+    ];
+    const max = Math.max(48, width - 14);
+    const text = candidates.find((s) => capWidth(s) <= max) || candidates[candidates.length - 1];
+    const sp = text.indexOf(' ');
+    return {
+      date: sp > 0 ? text.slice(0, sp) : text,
+      rest: sp > 0 ? text.slice(sp + 1) : '',
+      full: b.full,
+    };
+  }
+
+  function makeCaption(it, width) {
+    const d = captionData(it, width);
+    const cap = document.createElement('div');
+    cap.className = 'tile-cap';
+    cap.title = d.full;
+    const date = document.createElement('span');
+    date.className = 'cap-date';
+    date.textContent = d.date;
+    cap.appendChild(date);
+    if (d.rest) {
+      const rest = document.createElement('span');
+      rest.className = 'cap-rest';
+      rest.textContent = d.rest;
+      cap.appendChild(rest);
+    }
+    return cap;
+  }
+
+  function makeTile(tile) {
+    const cell = document.createElement('div');
+    cell.className = 'tile-cell';
+    cell.style.width = tile.w + 'px';
+    // 高度随开关变化；虚拟绘制下只重建视口附近的图块，代价极小。
+    cell.style.height = (tile.h + cellH()) + 'px';
+
+    const el = document.createElement('div');
+    el.className = 'tile';
+    el.dataset.id = String(tile.it.id);
+    if (state.selected.has(tile.it.id)) el.classList.add('selected');
+    el.style.width = tile.w + 'px';
+    el.style.height = tile.h + 'px';
+    if (state.admin) {
+      const box = document.createElement('button');
+      box.type = 'button';
+      box.className = 'sel-box';
+      box.textContent = '✓';   // 对勾始终在，颜色由 CSS 按 悬停/选中 状态切换
+      box.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleSelect(tile.it.id, e.shiftKey);
+      });
+      el.appendChild(box);
+    }
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = tile.it.name;
+    img.src = thumbURL(tile.it.id);
+    img.onload = () => img.classList.add('loaded');
+    img.onerror = () => { img.style.background = '#222'; };
+    el.appendChild(img);
+    if (tile.it.isVideo) {
+      const b = document.createElement('div');
+      b.className = 'vbadge';
+      b.innerHTML = '<span class="ico">▶</span>' + fmtDuration(tile.it.duration);
+      el.appendChild(b);
+    } else if (tile.it.isLive) {
+      const b = document.createElement('div');
+      b.className = 'livebadge';
+      b.innerHTML = '<span class="live-ico"></span>LIVE';
+      el.appendChild(b);
+    }
+    // 收藏按钮（红心）：悬停显示，已收藏常亮；点击按 rel 写回服务端 favorites.txt。
+    const fav = document.createElement('button');
+    fav.type = 'button';
+    const favOn = state.favSet.has(tile.it.src);
+    fav.className = 'fav-box' + (favOn ? ' on' : '');
+    fav.title = favOn ? t("Remove favorite") : t("Favorite");
+    fav.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+    fav.addEventListener('click', (e) => { e.stopPropagation(); toggleTileFav(tile.it.src, fav); });
+    el.appendChild(fav);
+    // 悬停预览：真视频播原视频；动态图播配套 mp4。已压缩视频直接用，不转码。
+    const motionSrc = tile.it.isVideo ? photoURL(tile.it.id) :
+                      (tile.it.isLive ? videoURL(tile.it.liveVideo) : '');
+    if (motionSrc) {
+      let hoverVideo = null;
+      let armed = false;
+      el.addEventListener('mouseenter', () => {
+        armed = true;
+        // 短暂延迟，避免快速滑过时给浏览器制造大量视频请求
+        setTimeout(() => {
+          if (!armed || hoverVideo) return;
+          hoverVideo = document.createElement('video');
+          hoverVideo.className = 'hover-video';
+          hoverVideo.src = motionSrc;
+          hoverVideo.muted = true;
+          hoverVideo.loop = true;
+          hoverVideo.playsInline = true;
+          hoverVideo.preload = 'auto';
+          hoverVideo.addEventListener('error', () => { hoverVideo?.remove(); hoverVideo = null; });
+          el.insertBefore(hoverVideo, img.nextSibling);
+          try { hoverVideo.play().catch(() => {}); } catch (_) {}
+        }, 120);
+      });
+      el.addEventListener('mouseleave', () => {
+        armed = false;
+        if (hoverVideo) {
+          try { hoverVideo.pause(); hoverVideo.removeAttribute('src'); hoverVideo.load(); } catch (_) {}
+          hoverVideo.remove();
+          hoverVideo = null;
+        }
+      });
+    }
+    // 点图片始终进预览；只有点圆圈（sel-box 内 stopPropagation）才切换选择
+    el.addEventListener('click', () => openLightbox(tile.it.id));
+    cell.appendChild(el);
+    cell.appendChild(makeCaption(tile.it, tile.w));
+    return cell;
+  }
+
+  // ---------- 渲染 ----------
+  function wallWidth() {
+    const cs = getComputedStyle(stage);
+    return Math.max(320, stage.clientWidth
+      - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0));
+  }
+
+  function setRailVisible(on) {
+    document.body.classList.toggle('rail-on', on);
+    $('#yearRail').classList.toggle('hidden', !on);
+    if (!on) state.rail = null;
+  }
+
+  // ---------- 相册导入工具 ----------
+  function fmtSpeed(v) {
+    const n = Number(v) || 0;
+    return n > 0 ? n.toFixed(1) + " " + t("photos/s") : '—';
+  }
+
+  function fmtEta(v) {
+    const n = Number(v) || 0;
+    if (n <= 0) return '—';
+    if (n < 60) return Math.round(n) + " " + t("sec");
+    if (n < 3600) return Math.floor(n / 60) + " " + t("min") + " " + Math.round(n % 60) + " " + t("sec");
+    return Math.floor(n / 3600) + " " + t("hour") + " " + Math.floor((n % 3600) / 60) + " " + t("min");
+  }
+
+  function setImportPoll(ms) {
+    if (importTool.timer && importTool.pollMs === ms) return;
+    if (importTool.timer) { clearInterval(importTool.timer); importTool.timer = null; }
+    importTool.pollMs = ms > 0 ? ms : 0;
+    // 只在面板可见、页面前台且确实有任务时轮询；空闲/后台一律不发请求。
+    if (ms > 0 && !importPanel.classList.contains('hidden') && !document.hidden) {
+      importTool.timer = setInterval(refreshImportStatus, ms);
+    }
+  }
+
+  function stageIndex(stage) {
+    const s = String(stage || '');
+    if (classifyTask()) {
+      const i = CLASSIFY_STAGES.findIndex((name) => s.includes(name));
+      return i;
+    }
+    if (s.includes('扫描')) return 0;
+    if (s.includes('EXIF') || s.includes('解析')) return 1;
+    if (s.includes('缩略图')) return 2;
+    if (s.includes('索引')) return 3;
+    if (s.includes('完成')) return 4;
+    return -1;
+  }
+
+  function renderImportNotice() {
+    const box = $('#impNotice');
+    const cap = importTool.cap;
+    let html = '';
+    if (!cap) {
+      box.classList.add('hidden');
+      return;
+    }
+    if (!cap.enabled) {
+      html = t("Server OS is {0}; the Album Import Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
+    } else if (!cap.adminEnabled) {
+      html = t("First run <code>python initalbum.py</code> in a Windows terminal to configure the album folder and set the admin password.")
+           + t("Without a password this page is viewable directly; once set, login is required.");
+    } else if (!state.admin) {
+      html = t("This page requires the admin password. Click Admin in the top bar to log in before running the import.");
+    }
+    box.innerHTML = html;
+    box.classList.toggle('hidden', !html);
+  }
+
+  // ---------- AI 分类运行环境：依赖 / 模型 ----------
+
+  function setRtPoll(ms) {
+    if (importTool.rtTimer) { clearInterval(importTool.rtTimer); importTool.rtTimer = null; }
+    if (ms > 0 && !importPanel.classList.contains('hidden') && !document.hidden) {
+      importTool.rtTimer = setInterval(() => refreshSetupStatus(importTool.rtKind), ms);
+    }
+  }
+
+  function rtDot(sel, state) {
+    const el = $(sel);
+    if (!el) return;
+    el.classList.remove('ok', 'no', 'busy');
+    if (state) el.classList.add(state);
+  }
+
+  function renderRuntime() {
+    if (!classifyTask()) return;
+    const rt = importTool.runtime || {};
+    const caps = importTool.cap || {};
+    const deps = rt.depsReady ?? caps.depsReady ?? false;
+    const model = rt.modelReady ?? caps.modelReady ?? false;
+    $('#rtDepsDot').className = 'imp-rt-dot ' + (deps ? 'ok' : 'no');
+    $('#rtModelDot').className = 'imp-rt-dot ' + (model ? 'ok' : 'no');
+    $('#rtDepsState').textContent = deps ? t("Deps ready") : t("Not installed");
+    $('#rtModelState').textContent = model ? t("Deps ready") : t("Not downloaded");
+    $('#rtDepsBtn').textContent = deps ? t("Reinstall") : t("Install");
+    $('#rtModelBtn').textContent = model ? t("Redownload") : t("Download");
+    // 依赖就绪后才允许开始分类
+    const startBtn = $('#impStart');
+    const busy = !!(importTool.rtKind && importTool.rtStatus?.running);
+    startBtn.disabled = busy || !(deps && model);
+    if (!deps || !model) {
+      startBtn.title = !deps ? t("Install deps first") : t("Download model first");
+    } else {
+      startBtn.title = '';
+    }
+  }
+
+  async function refreshRuntime() {
+    if (!classifyTask() || state.adminEnabled && !state.admin) return;
+    try {
+      const r = await fetch('/api/tools/runtime-status', { cache: 'no-store' });
+      if (r.status === 401) return;
+      const d = await r.json();
+      if (!d.ok) return;
+      importTool.runtime = d;
+      renderRuntime();
+    } catch (_) { /* 忽略 */ }
+  }
+
+  function renderSetupProgress(kind) {
+    const st = importTool.rtStatus || {};
+    const box = $('#rtProgress');
+    const running = !!st.running;
+    box.hidden = !running && st.state === 'idle';
+    if (st.state === 'idle') return;
+    const what = st.current || st.message || t("Preparing...");
+    $('#rtWhat').textContent = what;
+    $('#rtSpeed').textContent = st.speed_text || (st.speed ? st.speed + ' B/s' : '—');
+    const pct = Math.max(0, Math.min(100, Number(st.percent) || 0));
+    $('#rtBar').style.width = pct + '%';
+    const fp = Math.max(0, Math.min(100, Number(st.file_percent) || 0));
+    $('#rtFilePct').textContent = (st.stage || '') + (st.index ? `  ${st.index}/${st.total || '?'}` : '') + ` · ${fp}%`;
+    const elapsed = Number(st.elapsed) || 0;
+    $('#rtElapsed').textContent = elapsed + 's';
+    $('#rtCancel').disabled = !running;
+    // 三态点：运行中的那一项闪蓝
+    rtDot('#rtDepsDot', running && kind === 'deps' ? 'busy' : (importTool.runtime?.depsReady ? 'ok' : 'no'));
+    rtDot('#rtModelDot', running && kind === 'model' ? 'busy' : (importTool.runtime?.modelReady ? 'ok' : 'no'));
+  }
+
+  async function refreshSetupStatus(kind) {
+    if (!kind || document.hidden || importPanel.classList.contains('hidden')) return;
+    const url = kind === 'deps' ? '/api/tools/deps-status' : '/api/tools/model-status';
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (r.status === 401) { setRtPoll(0); return; }
+      const d = await r.json();
+      if (!d.ok) return;
+      const prev = importTool.rtStatus?.state;
+      importTool.rtStatus = d.status || {};
+      importTool.rtEvents = d.events || [];
+      importTool.runtime = { depsReady: d.depsReady, modelReady: d.modelReady };
+      renderSetupProgress(kind);
+      renderRuntime();
+      // 结束：停轮询、刷新环境、把安装明细塞进事件面板
+      if (prev !== 'done' && prev !== 'error' && prev !== 'cancelled' &&
+          ['done', 'error', 'cancelled'].includes(importTool.rtStatus.state)) {
+        setRtPoll(0);
+        importTool.rtKind = null;
+        await refreshRuntime();
+        importTool.events = (importTool.rtEvents || []).map((e) => ({
+          stage: e.stage || e.event, message: e.message || e.name || '',
+        }));
+        renderImportEvents();
+      }
+    } catch (_) { /* 忽略 */ }
+  }
+
+  async function startSetup(kind) {
+    if (state.adminEnabled && !state.admin) {
+      importTool.pending = true; showAdminModal(); return;
+    }
+    const url = kind === 'deps' ? '/api/tools/install-deps-start' : '/api/tools/download-model-start';
+    const body = kind === 'deps' ? { indexUrl: $('#rtIndexUrl').value.trim() } : {};
+    $('#rtWhat').textContent = t("Starting...");
+    $('#rtSpeed').textContent = '—';
+    $('#rtBar').style.width = '0%';
+    $('#rtProgress').hidden = false;
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin', body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!d.ok) {
+        $('#rtWhat').textContent = d.error || t("Start failed");
+        return;
+      }
+      importTool.rtKind = kind;
+      importTool.rtStatus = { state: 'starting', running: true, current: '', percent: 0, stage: t("Start") };
+      setRtPoll(700);
+      refreshSetupStatus(kind);
+    } catch (e) {
+      $('#rtWhat').textContent = t("Request failed: ") + e;
+    }
+  }
+
+  async function stopSetup() {
+    try {
+      const r = await fetch('/api/tools/setup-cancel', { method: 'POST', credentials: 'same-origin' });
+      await r.json();
+    } catch (_) { /* 忽略 */ }
+  }
+
+  // 任务类型切换：索引 与 AI 分类 共用同一套进度面板，只切换文案与参数。
+  // switched=true 表示用户主动换了任务类型，清掉上一次的进度/事件。
+  function applyImportTask(switched) {
+    const cls = classifyTask();
+    $('#impModeLabel').textContent = cls ? t("Classification Mode") : t("Generation Mode");
+    const mode = $('#impMode');
+    mode.options[0].textContent = cls ? t("Incremental classification (resume, recommended)") : t("Incremental (recommended)");
+    mode.options[1].textContent = cls ? t("Full reclassify from scratch") : t("Full Rebuild");
+    $('#impStart').textContent = cls ? t("Start Classification") : t("Start Import");
+    $('#impWorkersField').style.display = cls ? 'none' : '';
+    $('#clsThreadsField').classList.toggle('hidden', !cls);
+    if (cls) syncCpuThreads();
+    $('#impIndexChecks').style.display = cls ? 'none' : '';
+    $('#impClassifyHint').hidden = !cls;
+    $('#impDoneLabel').textContent = cls ? t("This Classification") : t("Completed");
+    $('#impTotalLabel').textContent = cls ? t("Total Thumbnails") : t("Total Photos");
+    $('#impCachedLabel').textContent = cls ? t("Completed List") : t("Cache Reuse");
+    $('#impRuntime').hidden = !cls;
+    if (switched) {
+      // 切换任务时停掉轮询、清掉上一次的显示，避免两套任务的进度/事件混在一起。
+      setImportPoll(0);
+      importTool.status = null;
+      importTool.events = [];
+    }
+    renderImportStatus();
+    refreshImportStatus();
+    if (cls) {
+      refreshRuntime();
+      if (importTool.rtKind) { renderSetupProgress(importTool.rtKind); setRtPoll(700); }
+    } else {
+      setRtPoll(0);
+    }
+  }
+
+  function renderImportEvents() {
+    const events = importTool.events || [];
+    const box = $('#impEvents');
+    $('#impCount').textContent = events.length ? t("Last {0} entries", events.length) : '';
+    if (!events.length) {
+      box.innerHTML = `<div class="imp-empty">${t("Waiting to start...")}</div>`;
+      return;
+    }
+    box.innerHTML = events.slice().reverse().slice(0, 30).map((e) => {
+      const status = e.status || '';
+      const dot = status === 'done' ? 'done' : status === 'failed' ? 'failed' : '';
+      const name = e.file || e.message || '—';
+      const label = status === 'done' ? t("Done") : status === 'failed' ? t("Failed")
+        : status === 'cached' ? t("Cached") : (e.stage || t("Info"));
+      const size = e.size ? fmtSize(e.size) : '';
+      return `<div class="imp-event"><i class="dot ${dot}"></i>`
+        + `<span class="file" title="${escapeHtml(name)}">${escapeHtml(name)}</span>`
+        + `<span class="size">${escapeHtml(label)}</span>`
+        + (size ? `<span class="size">${escapeHtml(size)}</span>` : '') + '</div>';
+    }).join('');
+  }
+
+  function renderImportStatus() {
+    const st = importTool.status || {};
+    const s = st.state || 'idle';
+    const labels = { idle: t("Idle"), starting: t("Starting"), running: t("Processing"),
+                     done: t("Completed"), cancelled: t("Stopped"), error: t("Failed") };
+    const badge = $('#impBadge');
+    badge.textContent = labels[s] || s;
+    badge.className = 'imp-badge ' + (s === 'starting' || s === 'running' ? 'running' : s);
+    $('#impDone').textContent = (st.done || 0).toLocaleString();
+    // 分类任务里「已完成清单」= 本次新增 + 历史复用，反映真实已完成总数。
+    $('#impCached').textContent = (classifyTask() && st.doneTotal != null
+      ? st.doneTotal : (st.cached || 0)).toLocaleString();
+    $('#impFailed').textContent = (st.failed || 0).toLocaleString();
+    const total = Number(st.total) || 0;
+    // 断点复用同时计入 done 与 cached，直接相加会超过 100%；用服务端给的 progress。
+    const progress = st.progress == null
+      ? (st.done || 0) + Math.max(0, (st.cached || 0) - (st.reused || 0))
+      : Number(st.progress);
+    const pct = total ? Math.min(100, Math.max(0, progress) / total * 100) : 0;
+    $('#impTotal').textContent = total.toLocaleString();
+    $('#impSpeed').textContent = fmtSpeed(st.speed);
+    $('#impEta').textContent = fmtEta(st.eta);
+    $('#impBar').style.width = pct + '%';
+    const stages = classifyTask() ? CLASSIFY_STAGES : IMPORT_STAGES;
+    const idx = s === 'done' ? stages.length - 1 : stageIndex(st.stage);
+    $('#impStages').innerHTML = stages.map((name, i) =>
+      `<span class="${i < idx ? 'done' : i === idx ? 'active' : ''}">${escapeHtml(t(name))}</span>`).join('');
+    $('#impStage').textContent = st.stage || t("Idle");
+    $('#impElapsed').textContent = fmtDuration(st.elapsed);
+    const running = !!st.running;
+    const full = $('#impMode').value === 'full';
+    const locked = running || full;
+    $('#impRegen').disabled = locked;
+    $('#impExif').disabled = locked;
+    if (full) { $('#impRegen').checked = true; $('#impExif').checked = true; }
+    $('#impSource').disabled = running;
+    $('#impMode').disabled = running;
+    $('#impWorkers').disabled = running;
+    $('#clsThreads').disabled = running;
+    const cap = importTool.cap;
+    let disabled = running || !cap || !cap.enabled || (cap.adminEnabled && !state.admin);
+    if (classifyTask()) {
+      const rt = importTool.runtime || {};
+      const deps = rt.depsReady ?? cap?.depsReady ?? false;
+      const model = rt.modelReady ?? cap?.modelReady ?? false;
+      const busy = !!(importTool.rtKind && importTool.rtStatus?.running);
+      disabled = disabled || busy || !(deps && model);
+    }
+    $('#impStart').disabled = disabled;
+    $('#impStop').disabled = !running;
+    if (importTool.albumStale && !running) {
+      $('#impActionMsg').textContent = t("Import completed - the album page auto-refreshes when you return");
+      $('#impActionMsg').hidden = false;
+    }
+    if (!importPanel.classList.contains('hidden')) setImportPoll(running ? 800 : 0);
+    renderImportEvents();
+    renderImportNotice();
+  }
+
+  async function refreshImportStatus() {
+    if (document.hidden || importPanel.classList.contains('hidden')) return;
+    if (state.adminEnabled && !state.admin) return;   // 未登录不发，避免 401 空轮询
+    try {
+      const cls = classifyTask();
+      const r = await fetch(cls ? '/api/tools/classify-status' : '/api/tools/status',
+        { cache: 'no-store' });
+      if (r.status === 401) { setImportPoll(0); return; }
+      const d = await r.json();
+      if (!d.ok) { setImportPoll(0); return; }
+      const st = d.status || {};
+      if (cls) {
+        // 和转码一样按目标目录持久化：状态文件一直保留到下一次点击开始分类。
+        // 服务重启后内存作业槽为空，用快照 ts（或文件 mtime）判断脚本是否仍在写。
+        const now = Date.now() / 1000;
+        const fresh = st.ts && (now - Number(st.ts) < 15);
+        const scriptActive = (st.state === 'running' || st.state === 'starting') && fresh;
+        const stillRunning = !!st.running || scriptActive;
+        st.running = stillRunning;
+        if (st.started && (stillRunning || isMyClsJob(st))) {
+          rememberClsJob(st.started, st.source || importTool.cap?.source || '');
+        }
+        importTool.status = st;
+        importTool.events = d.events || [];
+        renderImportStatus();
+        setImportPoll(stillRunning ? 800 : 0);
+        return;
+      }
+      const prev = importTool.status?.state;
+      const hadWork = (st.done || 0) + (st.cached || 0) > 0;
+      // 导入在后台写的是 .cache 索引；服务端每次请求都会读新文件，
+      // 但当前页内存里的照片列表还是旧的，返回相册时自动刷新一次。
+      if ((prev === 'starting' || prev === 'running')
+          && (st.state === 'done' || (st.state === 'cancelled' && hadWork))) {
+        importTool.albumStale = true;
+      }
+      importTool.status = st;
+      importTool.events = d.events || [];
+      renderImportStatus();
+    } catch (_) { /* 工具状态轮询失败不影响相册 */ }
+  }
+
+  // 线程数上限取服务端逻辑核心数；默认一半，用户手改过的值不再覆盖。
+  function syncCpuThreads() {
+    const cores = Math.max(1, Number(importTool.cap?.cpuCores) || navigator.hardwareConcurrency || 4);
+    const el = $('#clsThreads');
+    el.max = String(cores);
+    el.title = t("1 to {0} logical cores - higher is faster but uses more CPU", cores);
+    if (!el.dataset.touched) el.value = String(Math.max(1, Math.floor(cores / 2)));
+    if (Number(el.value) > cores) el.value = String(cores);
+  }
+
+  async function loadToolCapabilities() {
+    try {
+      const r = await fetch('/api/tools/capabilities', { cache: 'no-store' });
+      const d = await r.json();
+      if (!d.ok) return;
+      importTool.cap = d;
+      syncCpuThreads();
+      transcodeCfg.cap = d;   // 压缩工具共用这份能力信息，避免再猜目录
+      // 页面一加载就把服务端配置的相册目录填进输出框，不等用户点进工具页。
+      if (!$('#cmpTarget').value.trim()) $('#cmpTarget').value = d.source || '';
+      syncTargetHint();
+      state.adminEnabled = !!d.adminEnabled;
+      const tab = $('#importTab');
+      tab.classList.toggle('disabled', !d.enabled);
+      tab.title = d.enabled
+        ? t("Run gen_album.py locally for incremental import")
+        : t("Server is not Windows ({0}); import tool unavailable", d.os);
+      if (!$('#impSource').value) $('#impSource').value = d.source || '';
+      if (!$('#impWorkers').value) $('#impWorkers').value = d.workers || 8;
+      renderImportNotice();
+      renderImportStatus();
+    } catch (_) {
+      const tab = $('#importTab');
+      tab.classList.add('disabled');
+      tab.title = t("Cannot get server capabilities, import tool unavailable");
+    }
+  }
+
+  function openImport() {
+    stage.classList.add('hidden');
+    $('#selBar').classList.add('hidden');
+    $('#zoomTools').classList.add('hidden');
+    capTools.classList.remove('hidden');
+    capTools.classList.add('disabled');
+    capToggle.disabled = true;
+    importPanel.classList.remove('hidden');
+    counter.textContent = t("Album Import Tool");
+    $('#impActionMsg').hidden = true;
+    applyImportTask(false);
+    renderImportNotice();
+  }
+
+  function closeImport() {
+    importPanel.classList.add('hidden');
+    if (importTool.timer) { clearInterval(importTool.timer); importTool.timer = null; }
+    importTool.pollMs = 0;
+  }
+
+  // 批量压缩转码工具：服务端本机运行 media_transcode.py，前端只负责参数与进度展示。
+  function openCompress() {
+    stage.classList.add('hidden');
+    $('#selBar').classList.add('hidden');
+    $('#zoomTools').classList.add('hidden');
+    capTools.classList.remove('hidden');
+    capTools.classList.add('disabled');
+    capToggle.disabled = true;
+    compressPanel.classList.remove('hidden');
+    counter.textContent = t("Batch Compress & Transcode Tool");
+    // 输出目录默认服务端相册目录；用户手动改过就保留，不每次进入都覆盖。
+    const applyAlbumDir = (cap) => {
+      if (!cap?.source) return;
+      transcodeCfg.cap = cap;
+      if (!$('#cmpTarget').value.trim()) $('#cmpTarget').value = cap.source;
+    };
+    if (transcodeCfg.cap) applyAlbumDir(transcodeCfg.cap);
+    else {
+      fetch('/api/tools/capabilities', { credentials: 'same-origin' })
+        .then(r => r.json()).then(applyAlbumDir).catch(() => {});
+    }
+    if (!transcodeCfg.ready) loadTranscodeConfig(); else applyVideoQuality();
+    // 每次进入工具页都先清空显示；只有本次会话启动过任务才保留结果。
+    if (!transTool.live) resetTransDisplay();
+    // 进入页面只拉一次；只有发现任务仍在跑才由它启动轮询。
+    refreshTransStatus();
+    // 再查一次历史：重开页面时用记住的目标目录认领结果（claim），
+    // 否则按当前目标框查；有已完成记录就展示最后一次。
+    const last = myLastJob();
+    checkTargetHistory(last && last.dst ? last.dst : $('#cmpTarget').value.trim(),
+      { claim: !!(last && last.dst) });
+  }
+
+  function closeCompress() {
+    compressPanel.classList.add('hidden');
+    $('#dirModal').classList.add('hidden');
+    setTransPoll(0);
+  }
+
+  // 压缩质量参数：名字与默认值全部来自 tools.json（经 /api/tools/transcode-config）。
+  const transcodeCfg = { modes: new Map(), imageTools: new Map(), ready: false, cap: null };
+  const ENCODER_LABELS = {
+    auto: t("Auto Detect"), cpu: 'CPU (libx265)', qsv: 'Intel QSV',
+    nvenc: 'NVIDIA NVENC', vcn: 'AMD VCN',
+  };
+
+  function applyVideoQuality() {
+    const sel = $('#cmpEncoder');
+    const input = $('#cmpVideoQ');
+    const label = $('#cmpVideoQLabel');
+    if (!sel || !input || !label) return;
+    let id = sel.value || 'auto';
+    let q = transcodeCfg.modes.get(id);
+    if (!q && id === 'auto') q = transcodeCfg.modes.get('cpu'); // auto 检测失败回退 CPU
+    const name = q?.name || 'CRF';
+    label.textContent = t("Video") + " " + name;
+    input.value = q?.default ?? 23;
+    // 不同参数的合法区间不同，按配置名给合理边界，不写死在模式选择里。
+    if (name === 'CRF' || name === 'QP' || name === 'CQ') {
+      input.min = '0'; input.max = '51';
+    } else if (name === 'QUALITY') {
+      input.min = '1'; input.max = '51';
+    } else {
+      input.removeAttribute('min'); input.removeAttribute('max');
+    }
+  }
+
+  async function loadTranscodeConfig() {
+    try {
+      const [cfgRes, capRes] = await Promise.all([
+        fetch('/api/tools/transcode-config', { credentials: 'same-origin' }),
+        fetch('/api/tools/capabilities', { credentials: 'same-origin' }),
+      ]);
+      const d = await cfgRes.json();
+      try { transcodeCfg.cap = await capRes.json(); } catch (_) {}
+      if (transcodeCfg.cap?.source && !$('#cmpTarget').value.trim()) {
+        $('#cmpTarget').value = transcodeCfg.cap.source;
+      }
+      if (!d.ok) return;
+      transcodeCfg.modes = new Map((d.videoModes || []).map(m => [m.id, m.quality]));
+      transcodeCfg.imageTools = new Map((d.imageTools || []).map(t => [t.name, t]));
+      transcodeCfg.ready = true;
+      const sel = $('#cmpEncoder');
+      // 用配置里的模式重建选项（保留自动检测作为第一项）。
+      const known = new Set(sel ? Array.from(sel.options).map(o => o.value) : []);
+      for (const [id] of transcodeCfg.modes) {
+        if (id !== 'auto' && !known.has(id) && sel) {
+          const opt = document.createElement('option');
+          opt.value = id; opt.textContent = ENCODER_LABELS[id] || id;
+          sel.appendChild(opt);
+        }
+      }
+      const toolFields = { avifenc: ['#cmpAvifQLabel', '#cmpAvifQ'], magick: ['#cmpMagickQLabel', '#cmpMagickQ'] };
+      for (const [name, [labelSel, inputSel]] of Object.entries(toolFields)) {
+        const tool = transcodeCfg.imageTools.get(name);
+        if (!tool) continue;
+        const label = $(labelSel), input = $(inputSel);
+        if (label && tool.quality?.name) label.textContent = name + " " + t("Quality (") + tool.quality.name + ')';
+        if (input && tool.quality?.default != null) input.value = tool.quality.default;
+      }
+      applyVideoQuality();
+    } catch (_) {
+      // 接口不可用时保留 HTML 里的静态默认值，不影响演示。
+    }
+  }
+
+  // ---- 批量压缩转码：启动 / 轮询 / 渲染 ----
+  const transTool = { timer: null, pollMs: 0, status: null, events: [], files: [], notes: [], live: false, seen: false };
+
+  // 记住本浏览器启动过的最后一个任务。任务在服务端独立进程里跑，关页面不会中断；
+  // 重开页面时用 started 时间戳认出「自己的上次任务」，把已完成的结果回显出来。
+  // 不认陌生任务，避免把别处启动的旧结果当成自己的数据显示。
+  const TRANS_JOB_KEY = 'pa_trans_job';
+  function rememberTransJob(started, source, dst) {
+    try {
+      localStorage.setItem(TRANS_JOB_KEY,
+        JSON.stringify({ started: Number(started) || 0, source: source || '', dst: dst || '' }));
+    } catch (_) { /* 隐私模式下不记忆，不影响运行 */ }
+  }
+  function myLastJob() {
+    try { return JSON.parse(localStorage.getItem(TRANS_JOB_KEY) || 'null'); }
+    catch (_) { return null; }
+  }
+  function isMyLastJob(st) {
+    if (!st || !st.started) return false;
+    try {
+      const j = myLastJob();
+      if (!j || !j.started) return false;
+      // 服务端落 starting 的时间与脚本快照的 started 相差不到 1 秒，留 10 秒余量。
+      return Math.abs(Number(st.started) - Number(j.started)) <= 10;
+    } catch (_) { return false; }
+  }
+
+  // 按类型聚合文件事件，算出图片/视频各自的真实压缩率（文件事件带 kind/src_bytes/out_bytes）。
+  function kindAgg(files, kind) {
+    let src = 0, out = 0, n = 0;
+    for (const f of (files || [])) {
+      if (f.kind !== kind || !f.ok) continue;
+      n += 1;
+      src += Number(f.src_bytes) || 0;
+      out += Number(f.out_bytes) || 0;
+    }
+    return { n, src, out, ratio: src > 0 ? (1 - out / src) * 100 : 0 };
+  }
+
+  function cmpEta(sec) {
+    if (!sec || sec <= 0) return t("Near completion");
+    sec = Math.round(sec);
+    if (sec < 60) return t("{0} sec", sec);
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return s ? t("{0} min {1} sec", m, s) : t("{0} min", m);
+  }
+
+  function setTransPoll(ms) {
+    if (transTool.timer) { clearInterval(transTool.timer); transTool.timer = null; }
+    transTool.pollMs = ms > 0 ? ms : 0;
+    // 空闲、离开面板或页面切后台都不轮询，避免无意义的 401 请求。
+    if (ms > 0 && !compressPanel.classList.contains('hidden') && !document.hidden) {
+      transTool.timer = setInterval(refreshTransStatus, ms);
+    }
+  }
+
+  function cmpBadge(state, text) {
+    const b = $('#cmpBadge');
+    b.className = 'imp-badge ' + (state || 'idle');
+    b.textContent = text;
+  }
+
+  function renderTransDetail(events, notes) {
+    const box = $('#cmpLiveRows');
+    const cmdBox = $('#cmpCmdBox'), cmdLog = $('#cmpCmdLog');
+    notes = notes || (events || []).filter(e => e.type === 'note').slice(-200);
+    if (cmdBox && cmdLog) {
+      cmdBox.classList.toggle('hidden', !notes.length);
+      cmdLog.textContent = notes.map(e => e.text || '').join('\n');
+    }
+    if (!events || !events.length) {
+      $('#cmpDemoRows').classList.add('hidden');
+      $('#cmpRowsCount').textContent = t("Waiting to start");
+      box.innerHTML = `<div class="imp-empty">${t("Waiting to start...")}</div>`;
+      return;
+    }
+    $('#cmpDemoRows').classList.add('hidden');
+    $('#cmpRowsCount').textContent = t("Last {0} entries - per-file ratio", events.length);
+    const rows = events.filter(e => e.type === 'file').slice().reverse();
+    box.innerHTML = rows.map(e => {
+      const st = e.cancelled ? ['warn', t("Interrupted")] : e.ok ? ['done', t("Done")] : ['fail', t("Failed")];
+      const ratio = e.ok && e.src_bytes
+        ? `<span class="ratio ${e.ratio >= 70 ? 'good' : e.ratio >= 40 ? 'mid' : 'low'}">${e.ratio.toFixed(1)}%</span>`
+        : '<span class="ratio low">—</span>';
+      return `<div class="cmp-row"><span class="st ${st[0]}">${st[1]}</span>` +
+        `<span class="name" title="${escapeHtml(e.name)}">${escapeHtml(e.name)}</span>` +
+        `<span>${t(e.kind === 'image' ? "Image" : "Video")}</span>` +
+        `<span>${fmtSize(e.src_bytes) || '—'}</span>` +
+        `<span>${e.ok ? fmtSize(e.out_bytes) : '—'}</span>` +
+        ratio + `<span>${e.ok ? fmtSize(e.saved) : '—'}</span>` +
+        `<span>${escapeHtml(e.tool || '—')}</span>` +
+        `<span>${Number(e.elapsed || 0).toFixed(1)}s</span></div>`;
+    }).join('');
+  }
+
+  function resetTransDisplay() {
+    transTool.status = null;
+    transTool.events = [];
+    transTool.files = [];
+    transTool.notes = [];
+    cmpBadge('idle', t("Ready"));
+    $('#cmpStatDone').textContent = '0';
+    $('#cmpStatTotal').textContent = '0';
+    $('#cmpStatOk').textContent = '0 / 0';
+    $('#cmpStatRatio').textContent = '—';
+    $('#cmpStatSrc').textContent = '—';
+    $('#cmpStatOut').textContent = '—';
+    $('#cmpStatSaved').textContent = '—';
+    $('#cmpStatSpeed').textContent = '—';
+    $('#cmpStatEta').textContent = '—';
+    $('#cmpElapsed').textContent = t("Elapsed 0 sec");
+    $('#cmpPhaseImage').className = 'cmp-phase';
+    $('#cmpImageState').textContent = t("Waiting");
+    $('#cmpImageBar').style.width = '0%';
+    $('#cmpImageCount').textContent = t("0 / 0 photos");
+    $('#cmpPhaseVideo').className = 'cmp-phase';
+    $('#cmpVideoState').textContent = t("Waiting");
+    $('#cmpVideoBar').style.width = '0%';
+    $('#cmpVideoOverallText').textContent = t("0 / 0 videos - overall progress");
+    $('#cmpVideoETA').textContent = '—';
+    $('#cmpCurrentBox').classList.add('hidden');
+    $('#cmpSumRatio').innerHTML = '0<span>%</span>';
+    $('#cmpSumSrc').textContent = '—';
+    $('#cmpSumOut').textContent = '—';
+    $('#cmpSumOutBar').style.width = '0%';
+    if ($('#cmpSumRatioBar')) $('#cmpSumRatioBar').textContent = '0%';
+    $('#cmpSumImageText').textContent = t("0 photos - images total");
+    $('#cmpSumVideoText').textContent = t("0 videos - videos total");
+    $('#cmpSumImageRatio').textContent = '—';
+    $('#cmpSumImageRatio').className = '';
+    $('#cmpSumVideoRatio').textContent = '—';
+    $('#cmpSumVideoRatio').className = '';
+    $('#cmpWorkers').disabled = false;
+    $('#cmpAvifQ').disabled = false;
+    $('#cmpMagickQ').disabled = false;
+    $('#cmpShowDetails').disabled = false;
+    const cap = transcodeCfg.cap;
+    $('#cmpStart').disabled = !!(cap && cap.adminEnabled && !state.admin);
+    $('#cmpStop').disabled = true;
+    renderTransDetail([], []);
+  }
+
+  function renderTransStatus() {
+    const s = transTool.status;
+    if (!s) return;
+    const running = !!s.running;
+    const pct = s.total ? Math.min(100, s.done / s.total * 100) : 0;
+    $('#cmpStatDone').textContent = s.done || 0;
+    $('#cmpStatTotal').textContent = s.total || 0;
+    $('#cmpStatOk').textContent = `${s.success || 0} / ${s.failed || 0}`;
+    $('#cmpStatRatio').textContent = (s.ratio || 0).toFixed(1) + '%';
+    $('#cmpStatSrc').textContent = fmtSize(s.src_bytes) || '—';
+    $('#cmpStatOut').textContent = fmtSize(s.out_bytes) || '—';
+    $('#cmpStatSaved').textContent = fmtSize(s.saved) || '—';
+    $('#cmpStatSpeed').textContent = (s.speed || 0).toFixed(1) + " " + t("files/s");
+    $('#cmpStatEta').textContent = running ? cmpEta(s.eta) : '—';
+    $('#cmpElapsed').textContent = t("Elapsed {0}", cmpEta(s.elapsed));
+
+    // 阶段 1：图片只有整体进度条
+    const ip = s.phase === 'image' && running ? t("In Progress") :
+      ((s.images && s.done >= s.images) || ['video', 'done'].includes(s.phase)) ? t("Completed") : t("Waiting");
+    $('#cmpPhaseImage').className = 'cmp-phase ' +
+      (ip === t("Completed") ? 'done' : ip === t("In Progress") ? 'running' : '');
+    $('#cmpImageState').textContent = ip;
+    const imageDone = Math.min(s.images || 0, s.done || 0);
+    $('#cmpImageBar').style.width = (s.images ? imageDone / s.images * 100 : 0) + '%';
+    $('#cmpImageCount').textContent = t("{0} / {1} photos", imageDone, s.images || 0);
+
+    // 阶段 2：视频整体 + 当前视频单独进度
+    const vd = Math.max(0, (s.done || 0) - (s.images || 0));
+    // 脚本完成时 state=done 但 phase 仍停在 video，完成判定不能只看 phase==='done'。
+    const vp = s.phase === 'video' && running ? t("Transcoding") :
+      (s.state === 'done' || s.phase === 'done' || (s.videos && vd >= s.videos))
+        ? t("Completed") : t("Waiting");
+    $('#cmpPhaseVideo').className = 'cmp-phase ' +
+      (vp === t("Completed") ? 'done' : vp === t("Transcoding") ? 'running' : '');
+    $('#cmpVideoState').textContent = vp;
+    $('#cmpVideoBar').style.width = (s.videos ? Math.min(100, vd / s.videos * 100) : 0) + '%';
+    $('#cmpVideoOverallText').textContent = t("{0} / {1} videos - overall progress", vd, s.videos || 0);
+    $('#cmpVideoETA').textContent = running ? cmpEta(s.eta) : '—';
+
+    const cur = s.current || {};
+    if (cur.name && vp === t("Transcoding")) {
+      $('#cmpCurrentBox').classList.remove('hidden');
+      $('#cmpCurrentName').textContent = cur.name;
+      $('#cmpCurrentBar').style.width = (cur.pct == null ? 0 : Math.min(100, cur.pct)) + '%';
+      $('#cmpCurrentPct').textContent = cur.pct == null ? '—' : cur.pct.toFixed(1) + '%';
+      $('#cmpCurrentDetail').textContent =
+        `${fmtSize(cur.cur || 0)} / ${fmtSize(cur.dur || 0)} · ${(cur.speed || 0).toFixed(1)}x`;
+    } else {
+      $('#cmpCurrentBox').classList.add('hidden');
+    }
+
+    // 汇总
+    const ratio = (s.ratio || 0).toFixed(1);
+    $('#cmpSumRatio').innerHTML = ratio + '<span>%</span>';
+    $('#cmpSumSrc').textContent = fmtSize(s.src_bytes) || '—';
+    $('#cmpSumOut').textContent = fmtSize(s.out_bytes) || '—';
+    $('#cmpSumOutBar').style.width = Math.min(100, Math.max(0, s.ratio || 0)) + '%';
+    if ($('#cmpSumRatioBar')) $('#cmpSumRatioBar').textContent = (s.ratio || 0).toFixed(1) + '%';
+    const ia = kindAgg(transTool.files, 'image');
+    const va = kindAgg(transTool.files, 'video');
+    $('#cmpSumImageText').textContent = t("{0} photos - {1} -> {2}", s.images || ia.n || 0, fmtSize(ia.src), fmtSize(ia.out));
+    $('#cmpSumVideoText').textContent = t("{0} videos - {1} -> {2}", s.videos || va.n || 0, fmtSize(va.src), fmtSize(va.out));
+    const imgR = $('#cmpSumImageRatio'), vidR = $('#cmpSumVideoRatio');
+    imgR.textContent = ia.n ? ia.ratio.toFixed(1) + '%' : '—';
+    vidR.textContent = va.n ? va.ratio.toFixed(1) + '%' : '—';
+    imgR.className = ia.ratio >= 40 ? 'good' : '';
+    vidR.className = va.ratio >= 40 ? 'good' : '';
+    $('#cmpWorkers').disabled = running;
+    $('#cmpAvifQ').disabled = running;
+    $('#cmpMagickQ').disabled = running;
+    $('#cmpShowDetails').disabled = running;
+
+    if (!running && ['done', 'error', 'cancelled'].includes(s.state)) {
+      const label = { done: t("Completed"), error: t("Failed"), cancelled: t("Stopped") }[s.state];
+      cmpBadge(s.state === 'error' ? 'fail' : s.state, label);
+      $('#cmpStart').disabled = false;
+      $('#cmpStop').disabled = true;
+    }
+    renderTransDetail(transTool.files.length ? transTool.files : transTool.events, transTool.notes);
+    void pct;
+  }
+
+  async function refreshTransStatus() {
+    if (document.hidden || compressPanel.classList.contains('hidden')) return;
+    if (state.adminEnabled && !state.admin) return;   // 未登录不发，避免 401 空轮询
+    try {
+      const r = await fetch('/api/tools/transcode-status', { credentials: 'same-origin', cache: 'no-store' });
+      if (r.status === 401) { setTransPoll(0); return; }
+      const d = await r.json();
+      if (!d.ok) { setTransPoll(0); return; }
+      const st = d.status || {};
+      const mine = isMyLastJob(st);
+      const now = Date.now() / 1000;
+      // 服务端进程还在跑就算运行中。服务重启后丢失进程句柄时，用脚本仍在写快照（ts 很近）兜底，
+      // 这样「关了页面、甚至服务也重启过」的后台任务仍能被识别为运行中并继续轮询。
+      const fresh = st.ts && (now - Number(st.ts) < 15);
+      const scriptActive = (st.state === 'running' || st.state === 'starting') && fresh;
+      const stillRunning = !!st.running || scriptActive;
+      st.running = stillRunning;
+      // 显示条件：任务在跑 / 本次页面启动过 / 本浏览器记住的上次任务 / 本次已显示过它的进度。
+      // 只隐藏与本浏览器无关、且没在运行的陈旧状态，避免把别人的旧结果显示出来。
+      if (!stillRunning && !transTool.live && !mine && !transTool.seen) { setTransPoll(0); return; }
+      transTool.seen = true;
+      // 看到正在运行的任务就记下来（含本次修复前启动的旧任务），关页面后重开仍认得它。
+      if (stillRunning && st.started) rememberTransJob(st.started, st.src || '', st.dst || '');
+      transTool.status = st;
+      transTool.events = d.events || [];
+      transTool.files = d.files || [];
+      transTool.notes = d.notes || [];
+      renderTransStatus();
+      setTransPoll(stillRunning ? 800 : 0);
+    } catch (_) { /* 单次失败不停止下一次重试 */ }
+  }
+
+  function cmpMsg(text) {
+    const m = $('#cmpActionMsg');
+    m.textContent = text || '';
+    m.hidden = !text;
+  }
+
+  function syncTargetHint(skipHistory) {
+    const v = $('#cmpTarget').value.trim();
+    $('#cmpTargetHint').textContent = v ? t("Will write to: ") + v : '';
+    if (!skipHistory) scheduleTargetHistory(v);
+  }
+
+  // ---- 目标目录历史记录：选目录后查该目录最后一次转码结果 ----
+  // 记录写在各目标目录自己的 .transcode-history/ 下，每个目录只保留最后一次，
+  // 换目录无记录就清空显示；重开页面时用 localStorage 记住的目录认领结果。
+  let transHistorySeq = 0;
+  let transHistoryTimer = null;
+  function scheduleTargetHistory(dir) {
+    if (transHistoryTimer) clearTimeout(transHistoryTimer);
+    transHistoryTimer = setTimeout(() => checkTargetHistory(dir), 350);
+  }
+  function checkTargetHistory(dir, opts) {
+    const d = (dir || '').trim();
+    opts = opts || {};
+    if (!d) { if (!opts.claim) resetTransDisplay(); return; }
+    // 本会话启动的任务仍在跑时不切换到历史显示；认领(claim)场景允许覆盖。
+    if (!opts.claim && transTool.live && transTool.status && transTool.status.running) return;
+    if (state.adminEnabled && !state.admin) return;
+    const seq = ++transHistorySeq;
+    fetch('/api/tools/transcode-history?dir=' + encodeURIComponent(d),
+      { credentials: 'same-origin', cache: 'no-store' })
+      .then(r => r.status === 401 ? null : r.json())
+      .then(data => {
+        if (!data || seq !== transHistorySeq) return;
+        if (!data.ok || !data.hasRecord) {
+          if (!opts.claim) resetTransDisplay();
+          return;
+        }
+        const st = data.status || {};
+        st.running = false;
+        transTool.status = st;
+        transTool.events = data.events || [];
+        transTool.files = data.files || [];
+        transTool.notes = data.notes || [];
+        transTool.seen = true;
+        if (!opts.claim) setTransPoll(0);
+        renderTransStatus();
+        const when = st.finished ? new Date(st.finished * 1000).toLocaleString('zh-CN') : '';
+        cmpMsg(t("Shown last transcode result for this folder") + (when ? '（' + when + '）' : ''));
+      })
+      .catch(() => {});
+  }
+
+  async function startTranscode() {
+    const cap = transcodeCfg.cap;
+    if (cap && cap.adminEnabled && !state.admin) { showAdminModal(); return; }
+    const source = $('#cmpSource').value.trim();
+    const target = $('#cmpTarget').value.trim();
+    if (!source) { cmpMsg(t("Please select the source folder")); return; }
+    if (!target) { cmpMsg(t("Please select the output folder (default album folder)")); return; }
+    const kind = $('#cmpKind').selectedIndex === 0 ? 'all'
+      : $('#cmpKind').selectedIndex === 1 ? 'image' : 'video';
+    const encoder = $('#cmpEncoder').value;
+    const workers = Math.max(1, Math.min(16, Number($('#cmpWorkers').value) || 8));
+    const imageQualities = {};
+    for (const [name, sel] of [['avifenc', '#cmpAvifQ'], ['magick', '#cmpMagickQ']]) {
+      const q = Number($(sel).value);
+      if (q >= 1 && q <= 100) imageQualities[name] = q;
+    }
+    const showDetails = !!$('#cmpShowDetails').checked;
+    $('#cmpStart').disabled = true;
+    cmpMsg(t("Starting..."));
+    try {
+      const r = await fetch('/api/tools/transcode-start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ source, destination: target, kind, encoder, workers,
+          imageQualities, showDetails,
+          videoQuality: Number($('#cmpVideoQ').value) || null }),
+      });
+      const d = await r.json();
+      if (!d.ok) { cmpMsg(d.error || t("Start failed")); $('#cmpStart').disabled = false; return; }
+      // 用服务端回传的绝对路径覆盖输入框，让用户明确看到实际产物位置。
+      $('#cmpTarget').value = d.dst || target;
+      syncTargetHint(true);
+      // 记住本次任务，关页面/重启后重开能认领这个任务的结果。
+      rememberTransJob(d.started, source, d.dst || target);
+      cmpMsg(t("Started (PID {0}) -> actual output: {1}", d.pid, d.dst || target));
+      cmpBadge('running', t("Transcoding"));
+      $('#cmpStop').disabled = false;
+      transTool.live = true;
+      transTool.status = null;
+      transTool.events = [];
+      transTool.files = [];
+      transTool.notes = [];
+      $('#cmpDemoRows').classList.add('hidden');
+      $('#cmpLiveRows').innerHTML = '';
+      if ($('#cmpCmdLog')) $('#cmpCmdLog').textContent = '';
+      if ($('#cmpCmdBox')) $('#cmpCmdBox').classList.add('hidden');
+      setTransPoll(800);
+      refreshTransStatus();
+    } catch (e) {
+      cmpMsg(t("Request failed: ") + e);
+      $('#cmpStart').disabled = false;
+    }
+  }
+
+  async function stopTranscode() {
+    $('#cmpStop').disabled = true;
+    try {
+      const r = await fetch('/api/tools/transcode-cancel', { method: 'POST', credentials: 'same-origin' });
+      const d = await r.json();
+      if (!d.ok) cmpMsg(d.error || t("Stop failed"));
+      else cmpMsg(t("Stop request sent"));
+    } catch (e) { cmpMsg(t("Request failed: ") + e); }
+    refreshTransStatus();
+  }
+
+  // ---- 目录浏览（服务端只列目录，不列文件） ----
+  const dirTool = { current: '', picked: '', field: '#cmpSource', token: 0 };
+
+  async function loadDir(path) {
+    const list = $('#dirList');
+    const msg = $('#dirMsg');
+    // 请求序号：连续快速导航时丢弃过期响应，避免旧结果把列表刷回去。
+    // 加载期间也不再清空列表——双击必须在同一个 DOM 节点上才触发，重建列表会吃掉第二下点击。
+    const token = ++dirTool.token;
+    msg.textContent = t("Loading...");
+    try {
+      const url = '/api/tools/browse' + (path ? '?path=' + encodeURIComponent(path) : '');
+      const res = await fetch(url, { credentials: 'same-origin' });
+      const obj = await res.json();
+      if (token !== dirTool.token) return;  // 过期响应：完全不碰 UI
+      msg.textContent = '';
+      if (!res.ok || !obj.ok) { msg.textContent = obj.error || t("Read folder failed"); list.innerHTML = ''; list._rows = []; return; }
+      dirTool.current = obj.current || '';
+      $('#dirPathInput').value = dirTool.current;
+      $('#dirCurrent').textContent = t("Current: ") + (dirTool.current || t("(local disk)"));
+      const rows = [];
+      if (obj.parent) {
+        rows.push({ name: t(".. Up"), path: obj.parent, up: true });
+      } else if (obj.windows) {
+        for (const d of (obj.drives || [])) rows.push({ name: d, path: d, up: false });
+      }
+      for (const d of (obj.dirs || [])) rows.push({ name: d.name, path: d.path, up: false });
+      if (!rows.length) { list.innerHTML = `<div class="dir-empty">${t("No subfolders in this folder")}</div>`; list._rows = []; return; }
+      list.innerHTML = rows.map((r, i) =>
+        '<div class="dir-item" data-i="' + i + '">' +
+        '<svg class="dir-ico"><use href="#i-albums"/></svg>' +
+        '<span class="dir-name">' + escapeHtml(r.name) + '</span>' +
+        (r.up ? `<span class="dir-up">${t("Up")}</span>` : '') + '</div>').join('');
+      list._rows = rows;
+    } catch (e) {
+      if (token !== dirTool.token) return;
+      msg.textContent = t("Request failed: ") + e;
+      list.innerHTML = '';
+      list._rows = [];
+    }
+  }
+
+  function openDirModal(field) {
+    dirTool.field = field || '#cmpSource';
+    $('#dirModal').classList.remove('hidden');
+    $('#dirMsg').textContent = '';
+    loadDir($(dirTool.field).value.trim() || '');
+  }
+
+  function pickDir() {
+    const val = $('#dirPathInput').value.trim() || dirTool.current;
+    if (!val) { $('#dirMsg').textContent = t("Please enter or select a folder"); return; }
+    $(dirTool.field).value = val;
+    if (dirTool.field === '#cmpTarget') syncTargetHint();
+    $('#dirModal').classList.add('hidden');
+  }
+
+  async function startImport() {
+    const cap = importTool.cap;
+    if (!cap || !cap.enabled) return;
+    if (cap.adminEnabled && !state.admin) { importTool.pending = true; showAdminModal(); return; }
+    // 目录由服务端配置固定，只读展示；不随请求提交。
+    importTool.albumStale = false;
+    const mode = $('#impMode').value;
+    const cls = classifyTask();
+    const workers = Math.max(1, Math.min(16, Number($('#impWorkers').value) || 8));
+    const cpuCores = Math.max(1, Number(importTool.cap?.cpuCores) || navigator.hardwareConcurrency || 4);
+    const threads = Math.max(1, Math.min(cpuCores,
+      Number($('#clsThreads').value) || Math.max(1, Math.floor(cpuCores / 2))));
+    $('#impStart').disabled = true;
+    $('#impActionMsg').textContent = t("Starting..."); $('#impActionMsg').hidden = false;
+    try {
+      const url = cls ? '/api/tools/classify-start' : '/api/tools/start';
+      const payload = cls
+        ? { full: mode === 'full', batchSize: workers, threads }
+        : { mode, workers, regenThumbs: $('#impRegen').checked, refreshExif: $('#impExif').checked };
+      const r = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      if (!d.ok) $('#impActionMsg').textContent = d.error || t("Start failed");
+      else {
+        $('#impActionMsg').textContent = t("Started (PID {0})", d.pid);
+        if (cls) rememberClsJob(d.started, importTool.cap?.source || $('#impSource').value || '');
+      }
+    } catch (e) {
+      $('#impActionMsg').textContent = t("Request failed: ") + e; $('#impActionMsg').hidden = false;
+    } finally {
+      refreshImportStatus();
+    }
+  }
+
+  async function stopImport() {
+    $('#impStop').disabled = true;
+    try {
+      const r = await fetch(classifyTask() ? '/api/tools/classify-cancel' : '/api/tools/cancel',
+        { method: 'POST', credentials: 'same-origin' });
+      const d = await r.json();
+      if (!d.ok) $('#impActionMsg').textContent = d.error || t("Stop failed"); $('#impActionMsg').hidden = false;
+    } catch (e) {
+      $('#impActionMsg').textContent = t("Request failed: ") + e; $('#impActionMsg').hidden = false;
+    } finally {
+      refreshImportStatus();
+    }
+  }
+
+  function render() {
+    // 地图浮层是 fixed + z-index:15，离开地图视图（含切到工具）必须先隐藏，
+    // 否则它会盖在工具面板上，看起来像工具无响应。
+    if (state.view !== 'map') mapWrap.classList.add('hidden');
+    if (state.view !== 'tags') {
+      $('#tagPanel').classList.add('hidden');
+      $('#tagToTop').classList.add('hidden');
+    }
+    if (state.view !== 'dirs') {
+      $('#dirPanel').classList.add('hidden');
+      $('#dirToTop').classList.add('hidden');
+      document.documentElement.classList.remove('dir-flat-on');
+    }
+    // 工具页只运行任务，不搜照片：隐藏顶栏搜索框。
+    const toolView = state.view === 'import' || state.view === 'compress';
+    $('#search').classList.toggle('hidden', toolView);
+    document.body.classList.toggle('tool-view', toolView);
+    if (state.view !== 'import' && state.view !== 'compress' && importTool.albumStale) {
+      importTool.albumStale = false;
+      location.reload();   // 重新拉 layout.bin，新导入的照片立即可见
+      return;
+    }
+    if (state.view === 'compress') {
+      setRailVisible(false);
+      document.body.classList.remove('cap-on');
+      closeImport();
+      openCompress();
+      return;
+    }
+    closeCompress();
+    if (state.view === 'import') {
+      setRailVisible(false);
+      document.body.classList.remove('cap-on');
+      openImport();
+      return;
+    }
+    closeImport();
+    if (state.view === 'map') {
+      setRailVisible(false);
+      document.body.classList.remove('cap-on');
+      $('#zoomTools').classList.add('hidden');
+      // 顶栏控件保持在位：地图/封面页没有图下文字，只把开关置灰，不再隐藏
+      capTools.classList.remove('hidden');
+      capTools.classList.add('disabled');
+      capToggle.disabled = true;
+      renderMap();
+      return;
+    }
+    $('#zoomTools').classList.remove('hidden');
+    capTools.classList.remove('hidden');
+    capTools.classList.remove('disabled');
+    capToggle.disabled = false;
+    stage.classList.remove('hidden');
+    mapWrap.classList.add('hidden');
+
+    if (state.view === 'tags') {
+      $('#tagPanel').classList.remove('hidden');
+      const list = filtered();
+      $('#tagWallCount').textContent = t("{0} photos", list.length.toLocaleString());
+      counter.textContent = t("{0} photos", list.length.toLocaleString());
+      const railOn = !!state.tagRels && list.length > 0;
+      if (!list.length) {
+        // 未选标签时留白即可，提示已经放在标签栏；选中后为空才单独提示。
+        stage.innerHTML = state.tagRels ? `<div class="tag-stage-empty">${t("No photos to show under this tag")}</div>` : '';
+        state.current = [];
+        state.rail = null;
+        setRailVisible(false);
+        updateTagToTop();
+        return;
+      }
+      // 先显示年份条，再算墙宽：wallWidth() 读 stage.clientWidth，
+      // 晚了会让最右一列被 76px 轨道盖住，必须等窗口 resize 才恢复。
+      setRailVisible(railOn);
+      document.body.classList.toggle('cap-on', state.cap);
+      state.groups = groupItems(list);
+      buildWall();
+      state.current = [];
+      for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      mountWallShells();
+      updateVirtualWall();
+      // 标签墙与主照片墙一样按天分组，用同一条年份拖动条快速跳转。
+      if (railOn) buildRail();
+      updateTagToTop();
+      return;
+    }
+    $('#tagPanel').classList.add('hidden');
+    if (state.view === 'dirs') {
+      $('#dirPanel').classList.remove('hidden');
+      renderDirPanel();
+      const node = dirNode(state.dirPath);
+      const list = dirItems();
+      counter.textContent = node ? t("{0} photos", list.length.toLocaleString()) : '';
+      $('#dirWallHead').classList.toggle('hidden', !list.length);
+      $('#dirWallTitle').textContent = state.dirPath ? state.dirPath.split('/').pop() : t("Root");
+      $('#dirWallCount').textContent = t("{0} photos", list.length.toLocaleString());
+      const railOn = list.length > 0;
+      if (!list.length) {
+        // 只有子目录时留白即可，卡片就是导航；本级没有直属照片不显示空态提示。
+        stage.innerHTML = '';
+        state.current = [];
+        state.rail = null;
+        setRailVisible(false);
+        updateDirToTop();
+        return;
+      }
+      // 先显示年份条，再算墙宽（wallWidth 读 stage.clientWidth）。
+      setRailVisible(railOn);
+      document.body.classList.toggle('cap-on', state.cap);
+      state.groups = groupItems(list);
+      buildWall();
+      state.current = [];
+      for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      mountWallShells();
+      updateVirtualWall();
+      if (railOn) buildRail();
+      updateDirToTop();
+      return;
+    }
+    $('#dirPanel').classList.add('hidden');
+    if (state.view === 'albums' && state.albumFilter === 0) {
+      setRailVisible(false);
+      document.body.classList.remove('cap-on');
+      capTools.classList.add('disabled');
+      capToggle.disabled = true;
+      renderAlbumGrid();
+      return;
+    }
+
+    const list = filtered();
+    counter.textContent = state.view === 'videos'
+      ? t("{0} videos", list.length.toLocaleString())
+      : t("{0} photos", list.length.toLocaleString());
+    state.groups = groupItems(list);
+    // 年份条在「时间线 / 收藏 / 视频」墙上出现，相册（封面列表和相册内）都不需要。
+    const railOn = (state.view === 'timeline' || state.view === 'favorites' || state.view === 'videos') && list.length > 0;
+    if (!list.length) {
+      stage.innerHTML = state.view === 'videos'
+        ? `<div class="empty">${t("No videos")}</div>`
+        : `<div class="empty">${t("No matching photos")}</div>`;
+      state.current = [];
+      setRailVisible(false);
+      document.body.classList.remove('cap-on');
+      return;
+    }
+    // 必须先定 rail-on 再 buildWall()：否则墙宽没扣掉右侧轨道，照片被年份条盖住。
+    setRailVisible(railOn);
+    document.body.classList.toggle('cap-on', state.cap);
+    buildWall();
+    // 灯箱导航列表用预计算的完整顺序（与是否绘制无关）
+    state.current = [];
+    for (const g of state.wall.groups) {
+      for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+    }
+    mountWallShells();
+    updateVirtualWall();
+    if (railOn) buildRail();
+  }
+
+  function renderAlbumGrid() {
+    counter.textContent = t("{0} albums", state.albums.length - 1);
+    stage.innerHTML = '';
+    const grid = document.createElement('div');
+    grid.className = 'album-cover';
+    for (const a of state.albums.slice(1)) {
+      const card = document.createElement('div');
+      card.className = 'album-card';
+      const cover = coverURL(a.name, a.coverId);
+      card.innerHTML =
+        `<img class="cover" loading="lazy" src="${cover}" alt="">` +
+        `<div class="info"><h3>${escapeHtml(a.name)}</h3><span>${t("{0} photos", a.count)}</span></div>`;
+      card.addEventListener('click', () => {
+        state.albumFilter = a.id;
+        render();
+      });
+      grid.appendChild(card);
+    }
+    stage.appendChild(grid);
+    state.current = [];
+  }
+
+  // ---------- 目录页：按 rel 的目录层级现场建树，子目录卡片 + 末级照片墙 ----------
+  // 树从 state.items 现场构建（不跑生成器、不落盘）。节点 count 含所有子目录，
+  // coverId 取该目录下第一张有效缩略图，没有直属照片时取第一个子目录的封面。
+  function buildDirTree() {
+    const root = { name: '', path: '', dirs: new Map(), items: [], count: 0, coverId: null };
+    for (const it of state.items) {
+      if (state.deleted.has(it.src)) continue;
+      const parts = it.src.replace(/\\/g, '/').split('/');
+      parts.pop(); // 末段是文件名
+      let node = root;
+      let path = '';
+      for (const seg of parts) {
+        path = path ? path + '/' + seg : seg;
+        let child = node.dirs.get(seg);
+        if (!child) {
+          child = { name: seg, path, dirs: new Map(), items: [], count: 0, coverId: null };
+          node.dirs.set(seg, child);
+        }
+        node = child;
+      }
+      node.items.push(it);
+    }
+    // 自底向上汇总数量与封面；子目录按数量降序，封面按树内第一张有效缩略图。
+    function finish(n) {
+      for (const child of n.dirs.values()) finish(child);
+      n.count = n.items.length + [...n.dirs.values()].reduce((s, c) => s + c.count, 0);
+      if (!n.coverId) {
+        const own = n.items.find((it) => state.strings.thumbs[it.id]);
+        if (own) n.coverId = own.id;
+        else {
+          const kids = [...n.dirs.values()].sort((a, b) => b.count - a.count);
+          for (const c of kids) if (c.coverId != null) { n.coverId = c.coverId; break; }
+        }
+      }
+    }
+    finish(root);
+    return root;
+  }
+
+  function dirNode(path) {
+    if (!state.dirTree) state.dirTree = buildDirTree();
+    if (!path) return state.dirTree;
+    let node = state.dirTree;
+    for (const seg of path.split('/')) {
+      node = node && node.dirs.get(seg);
+      if (!node) return null;
+    }
+    return node;
+  }
+
+  // 当前目录的直属照片（子目录用卡片进入，不在这里混进照片墙）。
+  function dirItems() {
+    const node = dirNode(state.dirPath);
+    if (!node) return [];
+    let list = node.items.filter((it) => !state.deleted.has(it.src));
+    const q = state.query.trim().toLowerCase();
+    if (q) {
+      list = list.filter((it) =>
+        [it.name, it.src, it.searchPlace || it.place, it.camera, it.album].some((s) => s.toLowerCase().includes(q)));
+    }
+    return list;
+  }
+
+  // 平铺：从当前目录递归收集全部子目录，全库 247 个目录一次渲染（封面懒加载）。
+  function flatDirs(node, out = []) {
+    for (const d of [...node.dirs.values()].sort((a, b) => b.count - a.count)) {
+      out.push(d);
+      flatDirs(d, out);
+    }
+    return out;
+  }
+
+  // 目录卡片：收起态和平铺态共用同一套封面 + 数量 + 名称/相对路径。
+  function dirCard(d) {
+    const cover = d.coverId != null ? thumbURL(d.coverId) : '';
+    return `<button type="button" class="dir-card" data-path="${escapeHtml(d.path)}">` +
+      `<img class="cover" loading="lazy" src="${cover}" alt="">` +
+      `<span class="cnt">${d.count.toLocaleString()}</span>` +
+      `<span class="meta"><span class="nm">${escapeHtml(d.name)}</span>` +
+      `<span class="pt">/${escapeHtml(d.path)}</span></span></button>`;
+  }
+
+  function renderDirPanel() {
+    const node = dirNode(state.dirPath);
+    const crumb = $('#dirCrumb');
+    const grid = $('#dirGrid');
+    const flat = $('#dirFlatGrid');
+    if (!node) {
+      crumb.innerHTML = `<span class="dir-empty">${t("Folder does not exist")}</span>`;
+      grid.innerHTML = '';
+      flat.innerHTML = '';
+      $('#dirTotal').textContent = '';
+      return;
+    }
+    // 面包屑：根目录 / 段 / 段，当前段不可点
+    const segs = state.dirPath ? state.dirPath.split('/') : [];
+    let html = `<button type="button" class="cb${segs.length ? '' : ' cur'}" data-path="">` +
+      `<svg><use href="#i-folder"/></svg>${t("Root")}</button>`;
+    let acc = '';
+    for (const seg of segs) {
+      acc = acc ? acc + '/' + seg : seg;
+      const last = acc === state.dirPath;
+      html += `<span class="sep">/</span><button type="button" class="cb${last ? ' cur' : ''}" data-path="${escapeHtml(acc)}">${escapeHtml(seg)}</button>`;
+    }
+    crumb.innerHTML = html;
+
+    const kids = [...node.dirs.values()].sort((a, b) => b.count - a.count);
+    const all = state.dirFlat ? flatDirs(node) : [];
+    $('#dirTotal').textContent = state.dirFlat
+      ? t("{0} subfolders (all expanded) - {1} photos", all.length, node.count.toLocaleString())
+      : (kids.length ? t("{0} subfolders - {1} photos", kids.length, node.count.toLocaleString())
+                     : t("{0} photos", list.length.toLocaleString()));
+    const expand = $('#dirExpand');
+    expand.textContent = state.dirFlat ? t("Collapse") : t("Flatten");
+    expand.title = state.dirFlat ? t("Collapse flatten, browse by folder hierarchy") : t("Flatten all subfolders (with covers)");
+    expand.classList.toggle('on', state.dirFlat);
+    document.documentElement.classList.toggle('dir-flat-on', state.dirFlat);
+    grid.classList.toggle('hidden', state.dirFlat);
+    flat.classList.toggle('hidden', !state.dirFlat);
+    // 平铺态：所有层级子目录平铺成带封面的卡片；收起态：只看当前层，像文件浏览器逐层进入。
+    const list = state.dirFlat ? all : kids;
+    const host = state.dirFlat ? flat : grid;
+    host.innerHTML = list.length ? list.map(dirCard).join('') : `<div class="dir-empty">${t("No subfolders here")}</div>`;
+  }
+
+  function openDir(path) {
+    state.dirPath = path || '';
+    state.query = '';
+    $('#search').value = '';
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  // 翻到目录照片墙深处时，悬浮按钮一键回到顶部目录卡片区。
+  function updateDirToTop() {
+    const btn = $('#dirToTop');
+    if (!btn) return;
+    const node = state.view === 'dirs' ? dirNode(state.dirPath) : null;
+    // 平铺态卡片很多，滚过一点就给「回到顶部」；收起态等目录卡片区滚出视口再给「回到目录」。
+    const show = !!node && (state.dirFlat
+      ? window.scrollY > 200
+      : (node.items.length > 0 && $('#dirPanel').getBoundingClientRect().bottom < 80));
+    const label = btn.querySelector('span');
+    if (label) label.textContent = state.dirFlat ? t("Back to top") : t("Back to Folders");
+    btn.title = state.dirFlat ? t("Back to flattened folders top") : t("Back to folder list");
+    btn.classList.toggle('hidden', !show);
+  }
+
+  // ---------- 标签页：顶部预设标签 + 下方照片墙 ----------
+  async function loadTags() {
+    if (state.tagLoaded) return;
+    const grid = $('#tagGrid');
+    grid.innerHTML = '<div class="tag-empty">' +
+      '<span class="tag-empty-ico"><svg><use href="#i-tag"/></svg></span>' +
+      `<span class="tag-empty-text">${t("Reading tags...")}</span></div>`;
+    try {
+      const r = await fetch('/api/tags?t=' + Date.now(), { cache: 'no-store' });
+      const d = r.ok ? await r.json() : { ok: false };
+      state.tags = d.ok ? (d.tags || []) : [];
+      state.tagLoaded = true;
+      renderTagCards();
+    } catch (_) {
+      state.tags = [];
+      state.tagLoaded = true;
+      renderTagCards();
+    }
+  }
+
+  function renderTagCards() {
+    const grid = $('#tagGrid');
+    const total = state.tags.reduce((n, t) => n + (t.count || 0), 0);
+    $('#tagTotal').textContent = state.tags.length
+      ? t("{0} tags - {1} photos", state.tags.length, total.toLocaleString())
+      : '';
+    if (!state.tags.length) {
+      grid.innerHTML = '<div class="tag-empty">' +
+        '<span class="tag-empty-ico"><svg><use href="#i-tag"/></svg></span>' +
+        `<span class="tag-empty-text" title="${t("No classification results yet. First select AI Image Classification in the Album Import Tool and run it, then come back here to see the tag photo wall.")}">` +
+        `${t("No classification results yet. First select AI Image Classification in the Album Import Tool and run it, then come back here to see the tag photo wall.")}</span>` +
+        `<button type="button" class="tag-empty-btn" data-tag-action="classify">${t("Run classification ->")}</button></div>`;
+      $('#tagWallHead').classList.add('hidden');
+      return;
+    }
+    grid.innerHTML = state.tags.map((tag) => {
+      const ico = TAG_ICO[tag.id] || 'i-tag';
+      return `<button type="button" class="tag-card${tag.id === state.tagId ? ' active' : ''}" data-tag="${escapeHtml(tag.id)}">` +
+        `<span class="ico"><svg><use href="#${ico}"/></svg></span>` +
+        `<span class="meta"><span class="nm">${escapeHtml(tag.name)}</span>` +
+        `<span class="ct">${t("{0} photos", Number(tag.count).toLocaleString())}</span></span></button>`;
+    }).join('');
+  }
+
+  // 空态里的「去运行分类」：直达导入工具的 AI 分类模式，沿用原来的管理密码校验。
+  function gotoClassify() {
+    const tab = $('#importTab');
+    if (!tab || tab.classList.contains('disabled')) return;
+    if (importTool.cap?.adminEnabled && !state.admin) {
+      importTool.pending = true;
+      importTool.pendingTask = 'classify';
+      showAdminModal();
+      return;
+    }
+    switchView('import');
+    $('#impTask').value = 'classify';
+    applyImportTask(true);
+  }
+
+  // 翻到标签照片墙深处时，标签卡片已经滚出屏幕；这个悬浮按钮一键回到顶部标签区。
+  function updateTagToTop() {
+    const btn = $('#tagToTop');
+    if (!btn) return;
+    const show = state.view === 'tags' && !!state.tagRels
+      && $('#tagPanel').getBoundingClientRect().bottom < 80;
+    btn.classList.toggle('hidden', !show);
+  }
+
+  async function selectTag(id) {
+    if (state.tagId === id && state.tagRels) return;
+    state.tagId = id;
+    state.tagRels = null;
+    renderTagCards();
+    const tagObj = state.tags.find((x) => x.id === id);
+    $('#tagWallTitle').textContent = tagObj ? tagObj.name : id;
+    $('#tagWallCount').textContent = '';
+    $('#tagWallHead').classList.remove('hidden');
+    stage.innerHTML = `<div class="empty">${t("Loading this tag's photos...")}</div>`;
+    try {
+      const r = await fetch('/api/tags/list?id=' + encodeURIComponent(id) + '&t=' + Date.now(), { cache: 'no-store' });
+      const d = r.ok ? await r.json() : { ok: false };
+      state.tagRels = (d.ok && Array.isArray(d.rels)) ? d.rels : [];
+    } catch (_) {
+      state.tagRels = [];
+    }
+    render();
+  }
+
+  function tagItems() {
+    if (!state.tagRels || !relToId) return [];
+    const out = [];
+    for (const rel of state.tagRels) {
+      const id = relToId.get(rel);
+      if (id === undefined) continue;
+      const it = state.byId.get(id);
+      if (it) out.push(it);
+    }
+    return out;
+  }
+
+  // ---------- 照片墙缩放档位（档位来自 config.json 的 wall.zoom_levels） ----------
+  function buildZoomBar() {
+    const seg = $('#zoomSeg');
+    seg.innerHTML = '';
+    for (const z of state.ui.zoom_levels) {
+      const b = document.createElement('button');
+      b.className = 'zoom-btn' + (z === state.zoom ? ' active' : '');
+      b.type = 'button';
+      b.dataset.zoom = z;
+      b.textContent = z + '%';
+      b.title = t("Photo wall shown at {0}%", z);
+      b.addEventListener('click', () => {
+        if (state.zoom === z) return;
+        state.zoom = z;
+        localStorage.setItem('pa_zoom', String(z));
+        seg.querySelectorAll('.zoom-btn').forEach((x) => x.classList.toggle('active', x === b));
+        // 重建照片墙会清空 DOM，先记住位置再还原，避免在深处切换档位时跳回顶部。
+        const y = window.scrollY;
+        render();
+        window.scrollTo(0, y);
+      });
+      seg.appendChild(b);
+    }
+  }
+
+  // ---------- 右侧年份拖动条（Immich 式 scrubber） ----------
+  let railDragging = false, bubbleTimer = null, railTick = 0;
+
+  function dateAt(scrollY) {
+    const r = state.rail;
+    if (!r || !r.offsets.length) return '';
+    let lo = 0, hi = r.offsets.length - 1, ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (r.offsets[mid].y <= scrollY) { ans = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return r.offsets[ans].day;
+  }
+
+  function buildRail() {
+    const rail = $('#yearRail');
+    const H = rail.clientHeight;
+    const total = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    // 坐标来自预计算布局，不再读 DOM offsetTop（避免 3486 分组的强制回流）。
+    // 时间线/收藏按天分组（YYYY-MM-DD），视频墙按月分组（YYYY-MM），两种都要能被拖动条识别。
+    const labelRe = state.view === 'videos' ? /^\d{4}-\d{2}$/ : /^\d{4}-\d{2}-\d{2}$/;
+    const origin = wallOriginShift();
+    const offsets = (state.wall?.groups || [])
+      .map((g) => ({ y: Math.max(0, g.y + origin - TOPBAR_H + 10), day: g.label || '' }))
+      .filter((o) => labelRe.test(o.day));
+    const years = new Map(), months = new Map();
+    for (const o of offsets) {
+      const y = o.day.slice(0, 4), m = o.day.slice(0, 7);
+      if (!years.has(y)) years.set(y, o.y);
+      if (!months.has(m)) months.set(m, o.y);
+    }
+    state.rail = { H, total, offsets, years };
+    const toRail = (y) => Math.max(0, Math.min(H, (y / total) * H));
+    const dots = $('#yrDots'), labels = $('#yrLabels');
+    dots.innerHTML = ''; labels.innerHTML = '';
+
+    let lastDot = -99;
+    for (const [, y] of months) {
+      const ry = toRail(y);
+      if (ry - lastDot < 7) continue;   // 太密就只留稀疏圆点，像 Immich
+      lastDot = ry;
+      const d = document.createElement('span');
+      d.style.top = ry + 'px';
+      dots.appendChild(d);
+    }
+    let lastLabel = -99;
+    for (const [yr, y] of years) {
+      const ry = toRail(y);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.year = yr;
+      b.textContent = yr;
+      b.style.top = ry + 'px';
+      b.addEventListener('pointerdown', (e) => e.stopPropagation());
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.scrollTo(0, state.rail.years.get(yr) || 0);
+        updateRail();
+      });
+      if (ry - lastLabel >= 24) { labels.appendChild(b); lastLabel = ry; }
+    }
+    updateRail();
+  }
+
+  function updateRail() {
+    const r = state.rail;
+    if (!r || $('#yearRail').classList.contains('hidden')) return;
+    const p = Math.max(0, Math.min(1, window.scrollY / r.total));
+    $('#yrHandle').style.top = (p * r.H) + 'px';
+    const yr = dateAt(window.scrollY).slice(0, 4);
+    $('#yrLabels').querySelectorAll('button').forEach((b) =>
+      b.classList.toggle('active', b.dataset.year === yr));
+  }
+
+  function showBubble(clientY) {
+    const r = state.rail;
+    if (!r) return;
+    const py = Math.max(0, Math.min(r.H, clientY - $('#yearRail').getBoundingClientRect().top));
+    const day = dateAt((py / r.H) * r.total);
+    const b = $('#yrBubble');
+    // 日期格式：2003 10（年 + 月，两位）
+    b.textContent = day ? `${day.slice(0, 4)} ${day.slice(5, 7)}` : '';
+    b.style.top = py + 'px';
+    b.classList.remove('hidden');
+  }
+
+  function scrubTo(clientY) {
+    const r = state.rail;
+    if (!r) return;
+    const py = Math.max(0, Math.min(r.H, clientY - $('#yearRail').getBoundingClientRect().top));
+    window.scrollTo(0, (py / r.H) * r.total);
+    updateRail();
+    showBubble(clientY);
+  }
+
+  function hideBubbleSoon() {
+    clearTimeout(bubbleTimer);
+    bubbleTimer = setTimeout(() => $('#yrBubble').classList.add('hidden'), 600);
+  }
+
+  (function bindRail() {
+    const rail = $('#yearRail');
+    rail.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      railDragging = true;
+      clearTimeout(bubbleTimer);
+      try { rail.setPointerCapture(e.pointerId); } catch (_) {}
+      scrubTo(e.clientY);
+    });
+    rail.addEventListener('pointermove', (e) => {
+      if (railDragging) scrubTo(e.clientY); else showBubble(e.clientY);
+    });
+    const end = () => { if (railDragging) { railDragging = false; hideBubbleSoon(); } };
+    rail.addEventListener('pointerup', end);
+    rail.addEventListener('pointercancel', end);
+    window.addEventListener('pointerup', end);
+    rail.addEventListener('pointerleave', () => {
+      if (!railDragging) $('#yrBubble').classList.add('hidden');
+    });
+    window.addEventListener('scroll', () => {
+      if (railTick) return;
+      railTick = requestAnimationFrame(() => {
+        railTick = 0;
+        if (state.wall && state.wall.groups.length && state.view !== 'map') updateVirtualWall();
+        updateRail();
+        updateTagToTop();
+        updateDirToTop();
+      });
+    }, { passive: true });
+  })();
+
+  // ---------- 地图：MapLibre 离线街道底图 + 照片点位聚合 ----------
+  // 底图读本地单文件存档 site/map.pmtiles（Esri 街道图，z1–6），由 pmtiles.js 提供瓦片；
+  // 服务端必须支持 HTTP Range。pmtiles.js 缺失时退回 /maps/{z}/{x}/{y}.jpg 目录（兼容旧部署）。
+  // 照片仍用 DOM 圆圈叠加，只显示张数不显示缩略图；坐标改用 map.project() 投影——
+  // 加拿大高纬度用旧的线性经纬度映射会和底图严重错位，必须走墨卡托投影。
+  const MAP_MAX_Z = 6;  // 瓦片下到 z6，地图最大级别统一引用此值（勿散落写死）
+  let mapBase = null;   // MapLibre 实例（只创建一次）
+  let pmProtocolReady = false;  // pmtiles 协议只注册一次
+  let mapCells = [];    // 当前聚合格 [{lat,lon,n,ids,el}]
+
+  function gridSize(z) { return 2 ** (z + 2); } // 聚合格密度，随地图缩放翻倍
+
+  function cellKey(lat, lon, z) {
+    const n = gridSize(z);
+    const x = Math.floor(((lon + 180) / 360) * n);
+    const y = Math.floor(((90 - lat) / 180) * n);
+    return `${x},${y}`;
+  }
+
+  function mapGridZ() {
+    return mapBase ? Math.max(1, Math.min(MAP_MAX_Z, Math.round(mapBase.getZoom()))) : 3;
+  }
+
+  function initMapBase() {
+    if (mapBase || typeof maplibregl === 'undefined') return;
+    const usePmtiles = typeof pmtiles !== 'undefined';
+    if (usePmtiles && !pmProtocolReady) {
+      maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);
+      pmProtocolReady = true;
+    }
+    mapBase = new maplibregl.Map({
+      container: 'mapBase',
+      style: {
+        version: 8,
+        sources: {
+          streets: {
+            type: 'raster',
+            tiles: usePmtiles
+              ? ['pmtiles:///map.pmtiles/{z}/{x}/{y}']
+              : ['/maps/{z}/{x}/{y}.jpg'],
+            tileSize: 256,
+            minzoom: 1,
+            maxzoom: MAP_MAX_Z,
+            attribution: '© Esri'
+          }
+        },
+        layers: [{ id: 'streets', type: 'raster', source: 'streets' }]
+      },
+      center: [0, 20],      // 默认世界视角（照片分布看全球）
+      zoom: 2,
+      minZoom: 1,
+      maxZoom: MAP_MAX_Z,   // 瓦片只到 z6，放大到此为止，不靠 overzoom
+      attributionControl: true,
+      dragPan: true,
+      dragRotate: false,
+      pitchWithRotate: false
+    });
+    // 点击命中：圆圈是纯视觉层不拦截指针，交回 MapLibre 判断点到哪个格
+    mapBase.on('click', (e) => {
+      let best = null, bestD = Infinity;
+      for (const c of mapCells) {
+        if (c.el.style.display === 'none') continue;
+        const d = Math.hypot(e.point.x - c.x, e.point.y - c.y);
+        const r = parseFloat(c.el.style.width) / 2 + 4;
+        if (d <= r && d < bestD) { best = c; bestD = d; }
+      }
+      if (best) showCell(best.ids);
+    });
+    // 平移只改位置；缩放跨档才重建聚合格（否则会闪）
+    mapBase.on('move', positionCells);
+    // 必须包一层：直接把 syncMapZoom 交给 on('zoom') 会把事件对象当 zOverride 传入 → NaN
+    mapBase.on('zoom', () => syncMapZoom());
+    mapBase.on('resize', positionCells);
+  }
+
+  function rebuildCells() {
+    const canvas = $('#mapCanvas');
+    const z = mapGridZ();
+    // 有 GPS 标志但坐标损坏（NaN/越界）的记录必须排除：否则 cellKey 会得到 "NaN,NaN"，
+    // positionCells 里 mapBase.project([NaN,NaN]) 抛错会中断整条 move/zoom 渲染链，
+    // 表现为地图不刷新、滚轮和拖动失效（加号因先同步了 label 而看似“生效”）。
+    const points = state.items.filter((it) => it.hasGps && !state.deleted.has(it.src)
+      && Number.isFinite(it.lat) && Number.isFinite(it.lon)
+      && it.lat >= -90 && it.lat <= 90 && it.lon >= -180 && it.lon <= 180);
+    const cells = new Map();
+    for (const it of points) {
+      const k = cellKey(it.lat, it.lon, z);
+      if (!cells.has(k)) cells.set(k, { lat: 0, lon: 0, n: 0, ids: [] });
+      const c = cells.get(k);
+      c.lat += it.lat; c.lon += it.lon; c.n++;
+      c.ids.push(it.id);
+    }
+    canvas.innerHTML = '';
+    mapCells = [];
+    for (const c of cells.values()) {
+      c.lat /= c.n; c.lon /= c.n;
+      const size = Math.max(26, Math.min(84, 20 + Math.log2(c.n + 1) * 10));
+      const el = document.createElement('div');
+      el.className = 'map-cell';
+      el.style.width = size + 'px';
+      el.style.height = size + 'px';
+      el.style.background = 'hsl(205 75% 55%)';   // 统一蓝色，数量只影响圆圈大小
+      el.textContent = c.n;   // 一律显示张数，不再往地图里加载缩略图
+      el.title = t("{0} photos - {1}, {2}", c.n, c.lat.toFixed(3), c.lon.toFixed(3));
+      canvas.appendChild(el);
+      c.el = el;
+      mapCells.push(c);
+    }
+    positionCells();
+  }
+
+  function positionCells() {
+    if (!mapBase) return;
+    const W = $('#mapCanvas').clientWidth || window.innerWidth;
+    const H = $('#mapCanvas').clientHeight || window.innerHeight;
+    for (const c of mapCells) {
+      // 兜底：任何非有限坐标都跳过，绝不把 NaN 交给 project（会抛错中断整批定位）
+      if (!Number.isFinite(c.lon) || !Number.isFinite(c.lat)) continue;
+      const p = mapBase.project([c.lon, c.lat]);
+      if (p.x < -100 || p.x > W + 100 || p.y < -100 || p.y > H + 100) {
+        c.el.style.display = 'none';
+      } else {
+        c.el.style.display = '';
+        c.el.style.left = p.x + 'px';
+        c.el.style.top = p.y + 'px';
+        c.x = p.x; c.y = p.y;   // 缓存屏幕坐标，供地图 click 命中圆圈
+      }
+    }
+  }
+
+  function renderMap() {
+    $('#zoomTools').classList.add('hidden');
+    stage.classList.add('hidden');
+    mapWrap.classList.remove('hidden');
+    const visible = state.items.filter((it) => !state.deleted.has(it.src)).length;
+    counter.textContent = t("{0} photos", visible.toLocaleString());
+    initMapBase();
+    if (!mapBase) return;
+    requestAnimationFrame(() => {
+      mapBase.resize();
+      state.mapZoom = mapGridZ();
+      $('#mapZoomLabel').textContent = 'z' + state.mapZoom;
+      rebuildCells();
+    });
+  }
+
+  function showCell(ids) {
+    state.current = ids;
+    openLightbox(ids[0]);
+  }
+
+  // ---------- 灯箱 ----------
+  let lbIndex = 0;
+  const infoState = { open: false, token: 0, cache: new Map() };
+  function currentItem() {
+    const id = state.current[lbIndex];
+    return state.byId?.get(id) || state.items.find((x) => x.id === id) || null;
+  }
+  function openLightbox(id) {
+    const idx = state.current.indexOf(id);
+    lbIndex = idx >= 0 ? idx : 0;
+    showCurrent();
+    lightbox.classList.remove('hidden');
+    document.body.classList.add('lb-open');   // 锁定背景滚动，滚轮不穿透照片墙
+  }
+  function showCurrent() {
+    if (!state.current.length) return;
+    const id = state.current[lbIndex];
+    const it = currentItem();
+    if (!it) return;
+    const media = $('#lbMedia');
+    resetZoom();   // 换照片/视频时放大状态复位
+    media.innerHTML = '';
+    const url = photoURL(id);
+    $('#lbMotion').classList.add('hidden');
+    $('#lbZoom').classList.toggle('hidden', !!it.isVideo);   // 视频有原生控制条，不做放大拖拽
+    if (it.isVideo) {
+      const v = document.createElement('video');
+      v.src = url; v.controls = true; v.autoplay = true;
+      media.appendChild(v);
+    } else {
+      const img = document.createElement('img');
+      img.src = url; img.alt = it.name;
+      media.appendChild(img);
+      if (it.isLive && it.liveVideo) {
+        // 动态图：默认静态大图，点按钮切换到动态视频
+        const btn = $('#lbMotion');
+        btn.classList.remove('hidden');
+        btn.onclick = () => {
+          if (media.querySelector('video')) return;
+          const v = document.createElement('video');
+          v.src = videoURL(it.liveVideo);
+          v.controls = true; v.autoplay = true; v.loop = true;
+          media.innerHTML = '';
+          media.appendChild(v);
+          resetZoom();
+          $('#lbZoom').classList.add('hidden');
+        };
+      }
+    }
+    // 左上角只留序号；文件名放到底部信息行下面单独一行（信息面板打开时 meta 隐藏，面板里本来就有文件名）。
+    $('#lbTitle').textContent = `${lbIndex + 1} / ${state.current.length}`;
+    $('#lbDownload').href = url;
+    $('#lbDownload').download = it.name;
+    syncLbFav(it.src);
+    const parts = [it.day, placeShort(it), it.camera, fmtSize(it.size)].filter(Boolean);
+    const meta = $('#lbMeta');
+    meta.replaceChildren();
+    const metaLine = document.createElement('div');
+    metaLine.textContent = parts.join(' · ');
+    const metaName = document.createElement('div');
+    metaName.className = 'lb-meta-name';
+    metaName.textContent = it.name;
+    meta.append(metaLine, metaName);
+    syncLbTrash();
+    if (infoState.open) loadInfo(it);
+  }
+
+  // ---------- 灯箱放大镜 ----------
+  // 状态：zoom.on 为是否放大；scale 倍率；tx/ty 平移像素；drag 拖动中。
+  // 放大 = 图片按 max(宽比, 高比) 撑满可见区（cover），超出部分拖动查看；滚轮在 cover 基础上继续放大。
+  const zoomState = { on: false, scale: 1, base: 1, tx: 0, ty: 0, drag: false,
+    sx: 0, sy: 0, ox: 0, oy: 0, pointerId: null };
+  function zoomTarget() { return $('#lbMedia img') || $('#lbMedia video'); }
+  function resetZoom() {
+    const z = zoomState;
+    z.on = false; z.scale = 1; z.tx = 0; z.ty = 0; z.drag = false;
+    $('#lbMedia').classList.remove('zoomed', 'dragging');
+    $('#lbZoom').classList.remove('zoomed');
+    const el = zoomTarget(); if (el) el.style.transform = '';
+    syncZoomLabel();
+  }
+  function syncZoomLabel() {
+    const b = $('#lbZoom');
+    const msg = zoomState.on ? 'Restore fit' : 'Zoom to fill';
+    b.title = t(msg); b.setAttribute('aria-label', t(msg));
+    b.dataset.i18nTitle = msg; b.dataset.i18nAria = msg;
+  }
+  function clampZoomPan() {
+    const z = zoomState, m = $('#lbMedia'), el = zoomTarget();
+    if (!el) return;
+    const box = m.getBoundingClientRect();
+    const nat = el.getBoundingClientRect();
+    // 未放大时 nat 就是适配尺寸；用 transform 前的基准尺寸算可拖范围。
+    const w = nat.width / (z.on ? z.scale : 1), h = nat.height / (z.on ? z.scale : 1);
+    const mx = Math.max(0, (w * z.scale - box.width) / 2) + 24;
+    const my = Math.max(0, (h * z.scale - box.height) / 2) + 24;
+    z.tx = Math.max(-mx, Math.min(mx, z.tx));
+    z.ty = Math.max(-my, Math.min(my, z.ty));
+  }
+  function applyZoom() {
+    const z = zoomState, el = zoomTarget();
+    if (!el || !z.on) return;
+    clampZoomPan();
+    el.style.transform = `translate(${z.tx}px, ${z.ty}px) scale(${z.scale})`;
+  }
+  function toggleZoom(force) {
+    const z = zoomState, el = zoomTarget();
+    if (!el) return;
+    const want = force === undefined ? !z.on : !!force;
+    if (!want) { resetZoom(); return; }
+    if (z.on) return;
+    const m = $('#lbMedia'), box = m.getBoundingClientRect(), r = el.getBoundingClientRect();
+    if (!box.width || !box.height || !r.width || !r.height) return;
+    // 放大到填满可见区：取宽高比例的较大者，保证两个方向都盖住。
+    z.base = Math.max(box.width / r.width, box.height / r.height);
+    z.scale = z.base; z.tx = 0; z.ty = 0; z.on = true;
+    m.classList.add('zoomed');
+    $('#lbZoom').classList.add('zoomed');
+    syncZoomLabel();
+    applyZoom();
+  }
+  function wheelZoom(e) {
+    // 滚轮绑定到整个灯箱，不能只绑在图片上：黑边/工具栏/nav 上滚动也要吞掉，
+    // 否则会穿透到被遮住的照片墙。信息面板内部需要自身滚动，单独放行。
+    if (lightbox.classList.contains('hidden')) return;
+    if (e.target.closest && e.target.closest('.info-panel')) return;
+    e.preventDefault();
+    const z = zoomState;
+    if (!z.on) {
+      // 未放大时向上滚进入放大，向下滚吞掉即可（不穿透背景）
+      if (e.deltaY < 0) toggleZoom(true);
+      return;
+    }
+    const f = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    const next = z.scale * f;
+    if (next < z.base) { resetZoom(); return; }   // 缩到最小还原为适应
+    z.scale = Math.min(z.base * 6, next);
+    applyZoom();
+  }
+  function startZoomDrag(e) {
+    const z = zoomState, m = $('#lbMedia');
+    if (!z.on || e.button !== 0) return;
+    z.drag = true; z.sx = e.clientX; z.sy = e.clientY; z.ox = z.tx; z.oy = z.ty;
+    z.pointerId = e.pointerId;
+    m.classList.add('dragging');
+    try { m.setPointerCapture(e.pointerId); } catch (_) {}
+    e.preventDefault();
+  }
+  function moveZoomDrag(e) {
+    const z = zoomState;
+    if (!z.drag) return;
+    z.tx = z.ox + (e.clientX - z.sx);
+    z.ty = z.oy + (e.clientY - z.sy);
+    applyZoom();
+  }
+  function endZoomDrag() {
+    const z = zoomState, m = $('#lbMedia');
+    if (!z.drag) return;
+    z.drag = false;
+    m.classList.remove('dragging');
+    if (z.pointerId != null) { try { m.releasePointerCapture(z.pointerId); } catch (_) {} z.pointerId = null; }
+  }
+
+  // ---------- 灯箱信息面板 ----------
+  function setRow(rowId, primary, secondary) {
+    const row = $('#' + rowId);
+    if (!row) return;
+    const a = String(primary || ''), b = String(secondary || '');
+    const p = row.querySelector('.info-primary');
+    const s = row.querySelector('.info-secondary');
+    if (p) p.textContent = a;
+    if (s) s.textContent = b;
+    row.classList.toggle('hidden', !a && !b);
+  }
+  function fmtTaken(value) {
+    const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/);
+    if (!m) return String(value || '');
+    const [, y, mo, d, h, mi, s] = m;
+    const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+    const week = [t("Sun"), t("Mon"), t("Tue"), t("Wed"), t("Thu"), t("Fri"), t("Sat")][dt.getDay()];
+    return t("{0}-{1}-{2} {3} {4}:{5}:{6}", y, Number(mo), Number(d), week, h, mi, s);
+  }
+  function coordText(lat, lon) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return '';
+    const ns = lat >= 0 ? 'N' : 'S';
+    const ew = lon >= 0 ? 'E' : 'W';
+    return `${Math.abs(lat).toFixed(4)}°${ns} ${Math.abs(lon).toFixed(4)}°${ew}`;
+  }
+  function renderInfo(info, it) {
+    const type = String(info.file_type || (it.name.split('.').pop() || '')).toUpperCase();
+    const fileType = type === 'JPG' ? 'JPEG' : type;
+    const w = Number(info.width) || it.w || 0;
+    const h = Number(info.height) || it.h || 0;
+    setRow('infoRowFile',
+      [fileType, w && h ? `${w} × ${h}` : '', info.size ? fmtSize(info.size) : ''].filter(Boolean).join(' · '),
+      [info.name || it.name, info.path && info.path !== (info.name || it.name) ? info.path : ''].filter(Boolean).join(' · '));
+
+    const taken = info.taken || it.day;
+    const timeNote = info.taken_source === 'file_mtime' ? t("File time (original has no capture time)") : t("EXIF capture time");
+    setRow('infoRowTime', fmtTaken(taken),
+      info.error ? info.error : (`${timeNote}${info.tz ? ' · ' + info.tz : ''}`));
+
+    const camera = info.camera || it.camera || '';
+    const expo = [info.iso, info.exposure].filter(Boolean).join(' · ');
+    setRow('infoRowCamera', camera, expo);
+
+    const lens = info.lens || info.lens_spec ||
+      [info.focal, info.aperture].filter(Boolean).join(' ');
+    const lensSub = [info.lens && info.lens_spec ? info.lens_spec : '',
+      info.focal35 ? t("Equivalent {0}", info.focal35) : ''].filter(Boolean).join(' · ');
+    setRow('infoRowLens', lens, lensSub);
+
+    const lat = Number.isFinite(info.lat) ? info.lat : (it.hasGps ? it.lat : NaN);
+    const lon = Number.isFinite(info.lon) ? info.lon : (it.hasGps ? it.lon : NaN);
+    const coords = coordText(lat, lon);
+    const geo = it.placeGeo || {};
+    const names = [];
+    for (const n of [geo.zh || it.place, geo.en]) {
+      if (n && !names.includes(n)) names.push(n);
+    }
+    const full = [geo.zh_full, geo.en_full && geo.en_full !== geo.zh_full ? geo.en_full : '']
+      .filter(Boolean).join(' / ');
+    setRow('infoRowPlace', names.join(' / ') || (coords ? t("Shooting location") : ''),
+      [full, coords, info.alt || ''].filter(Boolean).join(' · '));
+  }
+  // 静态 EXIF 表：生成期在电脑上提取好写进 /data/exif.json，路由器上只需静态文件服务，
+  // 不需要 Pillow。首次点 Info 时整表拉一次进内存，之后按 id 直接取，无逐张网络请求。
+  let exifPromise = null;
+  function loadExifTable() {
+    if (state.exif) return Promise.resolve(state.exif);
+    if (!exifPromise) {
+      exifPromise = fetch(`/data/exif.json?t=${Date.now()}`)
+        .then((res) => { if (!res.ok) throw new Error('exif.json HTTP ' + res.status); return res.json(); })
+        .then((data) => { state.exif = data.items || []; return state.exif; })
+        .catch((e) => { exifPromise = null; throw e; });
+    }
+    return exifPromise;
+  }
+  async function loadInfo(it) {
+    if (!it) return;
+    const token = ++infoState.token;
+    $('#infoTitle').textContent = it.name;
+    const loading = $('#infoLoading');
+    const base = {
+      ok: true, name: it.name, path: it.src,
+      file_type: (it.name.split('.').pop() || '').toUpperCase(),
+      width: it.w, height: it.h, size: it.size, taken: it.day,
+      taken_source: it.isVideo ? 'file_mtime' : '',
+    };
+    renderInfo(base, it);
+    if (it.isVideo) { loading.classList.add('hidden'); return; }
+
+    // 优先读静态表；缺表（旧数据未生成 exif.json）时回退到 /api/info，
+    // 保证升级前的相册在电脑上仍能显示完整信息。
+    try {
+      const table = await loadExifTable();
+      if (token !== infoState.token) return;
+      const detail = table[it.id];
+      if (detail) {
+        renderInfo({ ...detail, name: detail.name || it.name, path: detail.path || it.src }, it);
+        infoState.cache.set(it.id, detail);
+      } else {
+        // 表存在但这一张没有条目：可能是视频或坏图，保持基础信息即可。
+        const cached = infoState.cache.get(it.id);
+        if (cached) renderInfo(cached, it);
+        else {
+          try {
+            const res = await fetch(`/api/info?id=${it.id}&ts=${it.ts || 0}`);
+            const data = await res.json();
+            if (token !== infoState.token) return;
+            if (data.ok) { infoState.cache.set(it.id, data); renderInfo(data, it); }
+          } catch (_) { /* 兜底失败也不影响照片墙 */ }
+        }
+      }
+    } catch (e) {
+      if (token !== infoState.token) return;
+      const cached = infoState.cache.get(it.id);
+      if (cached) { renderInfo(cached, it); return; }
+      try {
+        const res = await fetch(`/api/info?id=${it.id}&ts=${it.ts || 0}`);
+        const data = await res.json();
+        if (token !== infoState.token) return;
+        if (data.ok) { infoState.cache.set(it.id, data); renderInfo(data, it); }
+        else renderInfo({ error: t("EXIF data not generated - run python gen_album.py --refresh-exif") }, it);
+      } catch (_) {
+        renderInfo({ error: t("EXIF data not generated - run python gen_album.py --refresh-exif") }, it);
+      }
+    } finally {
+      if (token === infoState.token) loading.classList.add('hidden');
+    }
+  }
+  function setInfoOpen(open) {
+    infoState.open = !!open;
+    resetZoom();   // 信息面板开合会改变可用区域，放大状态复位
+    lightbox.classList.toggle('info-open', infoState.open);
+    $('#infoPanel').classList.toggle('hidden', !infoState.open);
+    $('#lbInfo').classList.toggle('active', infoState.open);
+    $('#lbInfo').setAttribute('aria-expanded', String(infoState.open));
+    if (infoState.open) loadInfo(currentItem());
+    else infoState.token++;
+  }
+  // 灯箱垃圾桶：回收站接口需要管理模式；回收站视图里的照片已经在回收站，不再显示删除。
+  function syncLbTrash() {
+    const it = currentItem();
+    const show = state.admin && state.view !== 'trash' && !!it && !state.deleted.has(it.src);
+    $('#lbTrash').classList.toggle('hidden', !show);
+  }
+  async function recycleCurrent() {
+    if (!state.admin) return;
+    const it = currentItem();
+    if (!it || state.deleted.has(it.src)) return;
+    if (!confirm(t("Move this photo to trash? Original and thumbnail move together into .albumdata/recyclebin under the album folder; metadata is kept."))) return;
+    try {
+      const obj = await apiPost('/api/admin/recycle', {rels: [it.src], ids: [it.id]});
+      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      const moved = (obj.moved || []).map((r) => String(r).replace(/\\/g, '/'));
+      if (!moved.length) { alert(t("Operation failed")); return; }
+      moved.forEach((r) => state.deleted.add(r));
+      state.dirTree = null;
+      const idx = state.current.indexOf(it.id);
+      if (idx >= 0) state.current.splice(idx, 1);
+      if (!state.current.length) { closeLB(); }
+      else { if (lbIndex >= state.current.length) lbIndex = 0; showCurrent(); }
+      render();
+      alert(t("Moved {0} photos to trash{1}.", moved.length, (obj.missing || []).length ? `, ${obj.missing.length} failed` : ''));
+    } catch (e) { alert(t("Request failed: ") + e); }
+  }
+  function closeLB() {
+    lightbox.classList.add('hidden');
+    document.body.classList.remove('lb-open');  // 解锁背景滚动
+    resetZoom();
+    const v = $('#lbMedia video'); if (v) v.pause();
+  }
+  function navLB(delta) {
+    if (!state.current.length) return;
+    lbIndex = (lbIndex + delta + state.current.length) % state.current.length;
+    showCurrent();
+  }
+  // 收藏以服务端 .albumdata/favorites.txt 为准；localStorage 只做离线兜底和旧数据迁移。
+  async function loadFavorites() {
+    let serverRels = null;
+    try {
+      const r = await fetch('/api/favorites?t=' + Date.now(), { cache: 'no-store' });
+      const d = await r.json();
+      if (d.ok && Array.isArray(d.rels)) serverRels = d.rels.filter((s) => typeof s === 'string' && s);
+    } catch (_) {}
+    const migrated = new Set();
+    try {
+      const local = JSON.parse(localStorage.getItem('pa_fav') || '[]');
+      for (const v of local) {
+        if (typeof v === 'string' && v) migrated.add(v);
+        else { const it = state.byId.get(v); if (it && it.src) migrated.add(it.src); }
+      }
+    } catch (_) {}
+    // 老版本只存了浏览器：首次升级、服务端还没收藏时，把本地这份补写过去。
+    if (serverRels && serverRels.length === 0 && migrated.size) {
+      for (const rel of migrated) {
+        try {
+          await fetch('/api/favorites', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rel, add: true }) });
+        } catch (_) { /* 离线时保留本地，下次再试 */ }
+      }
+      serverRels = [...migrated];
+    }
+    state.favSet = new Set(serverRels || [...migrated]);
+    localStorage.setItem('pa_fav', JSON.stringify([...state.favSet]));
+  }
+
+  function setServerFav(rel, add) {
+    fetch('/api/favorites', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rel, add }) }).catch(() => {});
+  }
+
+  // 照片墙上的收藏按钮：按稳定 rel 写回服务端，只更新当前按钮；收藏视图里要重排。
+  function toggleTileFav(src, btn) {
+    if (!src) return;
+    const on = !state.favSet.has(src);
+    if (on) state.favSet.add(src); else state.favSet.delete(src);
+    localStorage.setItem('pa_fav', JSON.stringify([...state.favSet]));
+    setServerFav(src, on);
+    btn.classList.toggle('on', on);
+    btn.title = on ? t("Remove favorite") : t("Favorite");
+    if (state.view === 'favorites') render();
+  }
+
+  function toggleFav() {
+    if (!state.current.length) return;
+    const it = currentItem();
+    if (!it || !it.src) return;
+    // 收藏按 rel 存，重建相册后依然指向同一张照片。
+    if (state.favSet.has(it.src)) state.favSet.delete(it.src); else state.favSet.add(it.src);
+    localStorage.setItem('pa_fav', JSON.stringify([...state.favSet]));
+    setServerFav(it.src, state.favSet.has(it.src));
+    syncLbFav(it.src);
+  }
+
+  // 灯箱收藏按钮：同步爱心实心/空心，与照片墙一致。
+  function syncLbFav(src) {
+    const on = state.favSet.has(src);
+    const btn = $('#lbFav');
+    btn.classList.toggle('on', on);
+    btn.title = on ? t("Remove favorite") : t("Favorite");
+  }
+
+  // ---------- 明暗主题（dark mode 黑夜模式） ----------
+  // 默认黑夜；localStorage 记住选择。head 里的同步脚本先打 class，避免刷新闪白。
+  function syncThemeToggle() {
+    const dark = !document.documentElement.classList.contains('light');
+    const btn = $('#darkToggle');
+    btn.classList.toggle('on', dark);
+    btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+    btn.querySelector('.pill-ico use').setAttribute('href', dark ? '#i-moon' : '#i-sun');
+  }
+  $('#darkToggle').addEventListener('click', () => {
+    const dark = document.documentElement.classList.toggle('light') === false;
+    localStorage.setItem('pa_theme', dark ? 'dark' : 'light');
+    syncThemeToggle();
+  });
+  syncThemeToggle();
+
+  // 相册导入工具事件
+  $('#impStart').addEventListener('click', startImport);
+  $('#impStop').addEventListener('click', stopImport);
+  $('#impMode').addEventListener('change', renderImportStatus);
+  $('#impTask').addEventListener('change', () => applyImportTask(true));
+  $('#clsThreads').addEventListener('input', () => { $('#clsThreads').dataset.touched = '1'; });
+  $('#rtDepsBtn').addEventListener('click', () => startSetup('deps'));
+  $('#rtModelBtn').addEventListener('click', () => startSetup('model'));
+  $('#rtCancel').addEventListener('click', stopSetup);
+
+  $('#cmpEncoder').addEventListener('change', applyVideoQuality);
+  $('#cmpTarget').addEventListener('input', syncTargetHint);
+  $('#cmpStart').addEventListener('click', startTranscode);
+  $('#cmpStop').addEventListener('click', stopTranscode);
+  $('#cmpBrowse').addEventListener('click', () => openDirModal('#cmpSource'));
+  $('#cmpTargetBrowse').addEventListener('click', () => openDirModal('#cmpTarget'));
+  $('#dirCancel').addEventListener('click', () => $('#dirModal').classList.add('hidden'));
+  $('#dirPick').addEventListener('click', pickDir);
+  $('#dirPathInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); loadDir($('#dirPathInput').value.trim()); }
+  });
+  $('#dirPathInput').addEventListener('change', () => loadDir($('#dirPathInput').value.trim()));
+  $('#dirModal .modal-backdrop').addEventListener('click', () => $('#dirModal').classList.add('hidden'));
+  $('#dirList').addEventListener('click', (e) => {
+    const item = e.target.closest('.dir-item');
+    if (!item) return;
+    const row = $('#dirList')._rows?.[Number(item.dataset.i)];
+    if (!row) return;
+    // 「返回上级」是导航按钮，单击直接上去；普通目录单击只选中，双击才进入。
+    if (row.up) { loadDir(row.path); return; }
+    $('#dirPathInput').value = row.path;
+    dirTool.current = row.path;
+  });
+  $('#dirList').addEventListener('dblclick', (e) => {
+    const item = e.target.closest('.dir-item');
+    if (!item) return;
+    const row = $('#dirList')._rows?.[Number(item.dataset.i)];
+    if (row && !row.up) loadDir(row.path);  // 上级行已由 click 处理，避免重复请求
+  });
+
+  // 页面切后台立即停掉工具轮询；回前台只补一次状态，有任务才恢复轮询。
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { setImportPoll(0); setTransPoll(0); return; }
+    if (!importPanel.classList.contains('hidden')) refreshImportStatus();
+    if (!compressPanel.classList.contains('hidden')) refreshTransStatus();
+  });
+
+  // ---------- 事件 ----------
+  $('#tabs').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.tab');
+    if (!btn) return;
+    if (btn.dataset.view === 'trash' && !state.admin) return;
+    if (btn.classList.contains('disabled')) return;
+    if (btn.dataset.view === 'import' && importTool.cap?.adminEnabled && !state.admin) {
+      importTool.pending = true;
+      importTool.pendingTask = null;
+      showAdminModal();
+      return;
+    }
+    document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+    btn.classList.add('active');
+    state.view = btn.dataset.view;
+    state.albumFilter = 0;
+    // 每次从侧栏进入目录视图都回到根目录；视图内切换靠面包屑/卡片，不重置。
+    if (state.view === 'dirs') { state.dirPath = ''; state.query = ''; $('#search').value = ''; }
+    clearSelection();
+    // 回收站数据独立加载（按 rel），加载完再渲染照片墙。
+    if (state.view === 'trash') {
+      stage.innerHTML = `<div class="empty">${t("Loading trash...")}</div>`;
+      await loadTrash();
+    }
+    if (state.view === 'tags') {
+      $('#tagWallHead').classList.add('hidden');
+      await loadTags();
+    }
+    render();
+  });
+
+  $('#tagGrid').addEventListener('click', (e) => {
+    const action = e.target.closest('[data-tag-action]');
+    if (action) {
+      if (action.dataset.tagAction === 'classify') gotoClassify();
+      return;
+    }
+    const card = e.target.closest('.tag-card');
+    if (card) selectTag(card.dataset.tag);
+  });
+  $('#tagToTop').addEventListener('click', () => window.scrollTo(0, 0));
+
+  // 目录页事件：面包屑与卡片都用 data-path 导航；回到目录按钮秒回顶部。
+  $('#dirCrumb').addEventListener('click', (e) => {
+    const cb = e.target.closest('.cb');
+    if (cb && !cb.classList.contains('cur')) openDir(cb.dataset.path);
+  });
+  $('#dirGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.dir-card');
+    if (card) openDir(card.dataset.path);
+  });
+  $('#dirFlatGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.dir-card');
+    if (card) openDir(card.dataset.path);
+  });
+  $('#dirExpand').addEventListener('click', () => {
+    state.dirFlat = !state.dirFlat;
+    renderDirPanel();
+  });
+  $('#dirToTop').addEventListener('click', () => window.scrollTo(0, 0));
+
+  // 管理模式事件
+  $('#adminBtn').addEventListener('click', showAdminModal);
+  $('#adminCancel').addEventListener('click', () => $('#adminModal').classList.add('hidden'));
+  $('.modal-backdrop').addEventListener('click', () => $('#adminModal').classList.add('hidden'));
+  $('#adminSubmit').addEventListener('click', doLogin);
+  $('#adminPwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+  $('#selClear').addEventListener('click', clearSelection);
+  $('#selExit').addEventListener('click', doLogout);
+  $('#selDownload').addEventListener('click', doDownload);
+  $('#selCover').addEventListener('click', doSetCover);
+  $('#selRecycle').addEventListener('click', doRecycle);
+  $('#selRestore').addEventListener('click', doRestore);
+  $('#search').addEventListener('input', (e) => {
+    state.query = e.target.value;
+    render();
+  });
+  $('#lbClose').addEventListener('click', closeLB);
+  $('.lb-backdrop').addEventListener('click', closeLB);
+  $('#lbPrev').addEventListener('click', () => navLB(-1));
+  $('#lbNext').addEventListener('click', () => navLB(1));
+  $('#lbFav').addEventListener('click', toggleFav);
+  $('#lbTrash').addEventListener('click', recycleCurrent);
+  $('#lbZoom').addEventListener('click', () => toggleZoom());
+  const lbMedia = $('#lbMedia');
+  lbMedia.addEventListener('dblclick', () => toggleZoom());
+  // 滚轮绑整个灯箱（含黑边/工具栏），避免穿透到背景照片墙；信息面板内放行自身滚动
+  lightbox.addEventListener('wheel', wheelZoom, {passive: false});
+  lbMedia.addEventListener('pointerdown', startZoomDrag);
+  lbMedia.addEventListener('pointermove', moveZoomDrag);
+  lbMedia.addEventListener('pointerup', endZoomDrag);
+  lbMedia.addEventListener('pointercancel', endZoomDrag);
+  $('#lbInfo').addEventListener('click', () => setInfoOpen(!infoState.open));
+  $('#infoBack').addEventListener('click', () => setInfoOpen(false));
+  function stepZoom(delta) {
+    if (!mapBase) return;
+    // 基于 state.mapZoom 步进，不依赖 getZoom() 当帧读数（增量地图缩放读数可能滞后一帧）
+    const cur = state.mapZoom || mapGridZ();
+    const next = Math.max(1, Math.min(MAP_MAX_Z, cur + delta));
+    mapBase.zoomTo(next);   // zoomTo 只改缩放、不动 center；不要带 duration（会触发内部 NaN）
+    syncMapZoom(next);      // 即时同步 UI，不等 zoom 事件
+  }
+  function syncMapZoom(zOverride) {
+    if (!mapBase) return;
+    const z = zOverride == null ? mapGridZ()
+      : Math.max(1, Math.min(MAP_MAX_Z, Math.round(zOverride)));
+    $('#mapZoomLabel').textContent = 'z' + z;
+    if (z !== state.mapZoom) { state.mapZoom = z; rebuildCells(); }
+    else positionCells();
+  }
+  $('#mapZoomIn').addEventListener('click', () => stepZoom(1));
+  $('#mapZoomOut').addEventListener('click', () => stepZoom(-1));
+  document.addEventListener('keydown', (e) => {
+    if (lightbox.classList.contains('hidden')) return;
+    const typing = ['INPUT', 'TEXTAREA'].includes(e.target.tagName);
+    if (e.key === 'Escape') {
+      if (infoState.open) setInfoOpen(false); else closeLB();
+    } else if (typing) {
+      return;
+    } else if (e.key === 'ArrowLeft') navLB(-1);
+    else if (e.key === 'ArrowRight') navLB(1);
+    else if (e.key === 'i' || e.key === 'I') setInfoOpen(!infoState.open);
+  });
+  let resizeTimer;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (state.view === 'map') { renderMap(); return; }
+      const width = wallWidth();
+      // 滚动条出现/消失会触发小幅 resize，低于阈值不重排，避免 6 万张图反复重建。
+      if (!state.lastWidth || Math.abs(width - state.lastWidth) > Math.max(6, state.lastWidth * 0.01)) {
+        render();
+      } else if (state.rail) {
+        buildRail();   // 只有窗口高度变化：重算轨道长度与刻度位置
+      }
+    }, 200);
+  });
+
+  // ---------- 工具 ----------
+  function fmtSize(b) {
+    if (!b) return '';
+    const u = ['B', 'KB', 'MB', 'GB'];
+    let i = 0, v = b;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i ? 1 : 0) + u[i];
+  }
+  function fmtDuration(sec) {
+    if (!sec || sec <= 0) return '';
+    sec = Math.round(sec);
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // 等 i18n 字典加载完再渲染动态文案，避免中文模式下首屏闪英文。
+  if (window.I18N && I18N.ready) I18N.ready.then(load); else load();
+  // 切换语言后重载页面，让虚拟墙、工具面板等所有动态文案都按新语言重绘。
+  window.addEventListener('i18n:change', () => location.reload());
+})();

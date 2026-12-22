@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261218a">
 <link rel="alternate icon" type="image/png" href="favicon-32.png?v=20261218a">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=20261218a">
-<link rel="stylesheet" href="style.css?v=20261222d">
+<link rel="stylesheet" href="style.css?v=20261223d">
 <link rel="stylesheet" href="vendor/maplibre-gl.css?v=20261219o">
 <script>try{if(localStorage.getItem('pa_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
 </head>
@@ -22,12 +22,13 @@
     <button class="tab active" data-view="timeline"><svg class="tab-ico"><use href="#i-image"/></svg><span data-i18n="Photos">照片</span></button>
     <button class="tab" data-view="videos"><svg class="tab-ico"><use href="#i-video"/></svg><span data-i18n="Videos">视频</span></button>
     <button class="tab" data-view="map"><svg class="tab-ico"><use href="#i-pin"/></svg><span data-i18n="Map">地图</span></button>
+    <button class="tab" data-view="regions"><svg class="tab-ico"><use href="#i-city"/></svg><span data-i18n="Regions">地区</span></button>
     <div class="group-title" data-i18n="Library">资源库</div>
     <button class="tab" data-view="favorites"><svg class="tab-ico"><use href="#i-star"/></svg><span data-i18n="Favorites">收藏夹</span></button>
     <button class="tab" data-view="albums"><svg class="tab-ico"><use href="#i-albums"/></svg><span data-i18n="Albums">相册</span></button>
     <button class="tab" data-view="tags"><svg class="tab-ico"><use href="#i-tag"/></svg><span data-i18n="Tags">标签</span></button>
     <button class="tab" data-view="dirs"><svg class="tab-ico"><use href="#i-folder"/></svg><span data-i18n="Folders">文件夹</span></button>
-    <button class="tab hidden" data-view="trash" id="trashTab"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
+    <button class="tab disabled" data-view="trash" id="trashTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
     <div class="group-title" data-i18n="Tools">工具</div>
     <button class="tab" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
     <button class="tab" data-view="compress" id="compressTab"><svg class="tab-ico"><use href="#i-compress"/></svg><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span></button>
@@ -78,6 +79,27 @@
   </div>
   <button type="button" class="admin-btn" id="adminBtn" data-i18n="Admin Mode" data-i18n-title="Admin Mode" title="管理模式">🔒 管理</button>
   <button type="button" class="lang-btn" id="langBtn" title="Switch to Chinese">CN</button>
+  <div class="more-wrap hidden" id="albumMoreWrap">
+    <button type="button" class="more-btn" id="albumMoreBtn" aria-haspopup="menu" aria-expanded="false"
+            data-i18n-title="More options" title="更多操作">
+      <svg aria-hidden="true"><use href="#i-more"/></svg>
+    </button>
+    <div class="more-menu hidden" id="albumMoreMenu" role="menu">
+      <button type="button" class="more-item" id="albumBackBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-albums"/></svg>
+        <span data-i18n="Back to albums">返回相册</span>
+      </button>
+      <div class="more-sep" id="albumMoreSep"></div>
+      <button type="button" class="more-item danger" id="delAlbumBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-trash"/></svg>
+        <span data-i18n="Delete album">删除相册</span>
+      </button>
+      <button type="button" class="more-item danger hidden" id="emptyTrashBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-forever"/></svg>
+        <span data-i18n="Empty trash">清空垃圾桶</span>
+      </button>
+    </div>
+  </div>
 </header>
 
 <!-- 管理模式登录 -->
@@ -112,16 +134,77 @@
   </div>
 </div>
 
+<!-- 通用确认弹框：删除 / 恢复等破坏性操作 -->
+<div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMsg">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card confirm-card">
+    <div class="confirm-head">
+      <div class="confirm-icon" id="confirmIcon"><svg><use id="confirmIconUse" href="#i-trash"/></svg></div>
+      <div class="confirm-body">
+        <h3 id="confirmTitle"></h3>
+        <p id="confirmMsg"></p>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="confirmCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="danger" id="confirmOk" data-i18n="Confirm">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新建相册：Google Photos 风格居中弹窗 -->
+<div id="albumModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="albumModalTitle">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card album-modal-card">
+    <div class="album-modal-head">
+      <span class="album-modal-ico"><svg><use href="#i-albums"/></svg></span>
+      <h3 id="albumModalTitle" data-i18n="Create album">新建相册</h3>
+    </div>
+    <p id="albumDesc" data-i18n="Creates an empty folder inside albums/. You can move photos into it later from other views.">将在 albums 目录下创建同名空文件夹，之后可从其他视图挑选照片移动进来。</p>
+    <input id="albumName" type="text" maxlength="80" data-i18n-ph="Album title" placeholder="相册名称" autocomplete="off" spellcheck="false">
+    <div class="modal-msg" id="albumMsg"></div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="albumCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="primary" id="albumSubmit" data-i18n="Create">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加到已有相册：选中照片后挑选目标相册，也可直接新建相册 -->
+<div id="albumPickModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="albumPickTitle">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card album-pick-card">
+    <div class="album-modal-head">
+      <span class="album-modal-ico"><svg><use href="#i-albums"/></svg></span>
+      <h3 id="albumPickTitle" data-i18n="Add to album">添加到相册</h3>
+    </div>
+    <p id="albumPickDesc"></p>
+    <input id="albumPickSearch" type="search" maxlength="80" data-i18n-ph="Search albums" placeholder="搜索相册" autocomplete="off" spellcheck="false">
+    <div id="albumPickGrid" class="album-pick-grid"></div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="albumPickCancel" data-i18n="Cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastHost" class="toast-host" aria-live="polite"></div>
+
 <!-- 多选操作条 -->
 <div id="selBar" class="sel-bar hidden">
   <span class="sel-count" id="selCount" data-i18n="Selected 0">已选 0 张</span>
   <span class="sel-size" id="selSize"></span>
-  <button type="button" id="selCover" class="hidden" data-i18n="Set as Album Cover">设为相册封面</button>
-  <button type="button" id="selDownload" data-i18n="Download as ZIP">打包下载</button>
-  <button type="button" id="selRecycle" class="danger" data-i18n="Move to Trash">移入回收站</button>
-  <button type="button" id="selRestore" class="hidden" data-i18n="Restore">恢复</button>
-  <button type="button" id="selClear" class="ghost" data-i18n="Clear Selection">清空选择</button>
-  <button type="button" id="selExit" class="ghost" data-i18n="Exit Admin">退出管理</button>
+  <button type="button" id="selAlbum"><svg class="sel-ico"><use href="#i-albums"/></svg><span data-i18n="Add to album">添加到相册</span></button>
+  <button type="button" id="selCover" class="hidden"><svg class="sel-ico"><use href="#i-image"/></svg><span data-i18n="Set as Album Cover">设为相册封面</span></button>
+  <button type="button" id="selDownload"><svg class="sel-ico"><use href="#i-download"/></svg><span data-i18n="Download as ZIP">打包下载</span></button>
+  <button type="button" id="selRecycle" class="danger"><svg class="sel-ico"><use href="#i-trash"/></svg><span data-i18n="Move to Trash">移入回收站</span></button>
+  <button type="button" id="selPurge" class="hidden soft" data-i18n-title="Delete permanently">
+    <svg class="sel-ico"><use href="#i-forever"/></svg><span data-i18n="Delete permanently">永久删除</span>
+  </button>
+  <button type="button" id="selRestore" class="hidden soft" data-i18n-title="Restore">
+    <svg class="sel-ico"><use href="#i-restore"/></svg><span data-i18n="Restore">恢复</span>
+  </button>
+  <button type="button" id="selClear" class="ghost"><svg class="sel-ico"><use href="#i-close"/></svg><span data-i18n="Clear Selection">清空选择</span></button>
+  <button type="button" id="selExit" class="ghost"><svg class="sel-ico"><use href="#i-logout"/></svg><span data-i18n="Exit Admin">退出管理</span></button>
 </div>
 
 <!-- 相册导入工具 -->
@@ -422,6 +505,19 @@
   </div>
 </section>
 
+<section id="regionPanel" class="region-panel hidden">
+  <div class="region-panel-head">
+    <h2 data-i18n="Browse by region">按地区浏览</h2>
+    <span id="regionTotal"></span>
+    <button type="button" id="regionBack" class="region-back hidden" data-i18n="All regions">全部地区</button>
+  </div>
+  <div id="regionGrid" class="region-grid"></div>
+  <div id="regionWallHead" class="region-wall-head hidden">
+    <h3 id="regionWallTitle"></h3>
+    <span id="regionWallCount"></span>
+  </div>
+</section>
+
 <section id="dirPanel" class="dir-panel hidden">
   <nav id="dirCrumb" class="dir-crumb" data-i18n="Folder path" data-i18n-aria="Folder path" aria-label="目录路径"></nav>
   <div id="dirHead" class="dir-head">
@@ -434,6 +530,13 @@
     <h3 id="dirWallTitle"></h3>
     <span id="dirWallCount"></span>
   </div>
+</section>
+<section id="trashDirPanel" class="trash-dir-panel hidden">
+  <div class="trash-dir-head">
+    <h2 data-i18n="Deleted albums">已删除的相册</h2>
+    <span id="trashDirTotal"></span>
+  </div>
+  <div id="trashDirGrid" class="album-cover trash-dir-grid"></div>
 </section>
 <main id="stage" class="stage"></main>
 </div>
@@ -464,6 +567,7 @@
   <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13.5" r="3.2"/></symbol>
   <symbol id="i-aperture" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3l4.5 7.8M20 8.2l-8.8.5M20 15.8l-4.4-7.6M12 21l-4.4-7.8M4 15.8l8.8-.5M4 8.2l4.4 7.6"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s7-6.4 7-12a7 7 0 1 0-14 0c0 5.6 7 12 7 12z"/><circle cx="12" cy="9" r="2.4"/></symbol>
+  <symbol id="i-city" viewBox="0 0 24 24"><path d="M3 21h18M5 21V9h6v12M11 21V5h7v16M8 12h1M8 15h1M14 9h1M14 12h1M14 15h1"/></symbol>
   <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2-4.5-4.4 6.2-.9z"/></symbol>
   <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12 3H4v8l9 9 8-8-9-9z"/><circle cx="8" cy="8" r="1.4"/></symbol>
   <symbol id="i-tag-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 20c.6-3.4 3.2-5.5 6.5-5.5s5.9 2.1 6.5 5.5"/></symbol>
@@ -475,6 +579,10 @@
   <symbol id="i-tag-pano" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M2 15l5-4 4 3 4-4 7 6"/></symbol>
   <symbol id="i-tag-old" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="12" height="10" rx="1"/><circle cx="9.5" cy="10" r="1.5"/><path d="M7 16l4-4 3 3 2-2 2 3"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+  <symbol id="i-forever" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M9.8 11l4.4 4.4M14.2 11l-4.4 4.4"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4.5 11a7.5 7.5 0 1 1 2.2 5.3"/><path d="M4 5v6h6"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M14 8l4 4-4 4M18 12H9"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r="0.9" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-disk" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3.4a8.6 8.6 0 017.4 4.3"/></symbol>
   <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 00-5 5L4 17l3 3 5.5-5.5a4 4 0 005-5l-2.5 2.5-2.5-2.5z"/></symbol>
@@ -487,6 +595,8 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
   <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
   <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.25" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="2.25" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="2.25" fill="currentColor" stroke="none"/></symbol>
 </svg>
 
 <!-- 灯箱 -->
@@ -573,7 +683,7 @@
 
 <script src="vendor/maplibre-gl.js?v=20261219o"></script>
 <script src="vendor/pmtiles.js?v=20261219o"></script>
-<script src="i18n.js?v=20261221m"></script>
-<script src="app.js?v=20261222e"></script>
+<script src="i18n.js?v=20261223d"></script>
+<script src="app.js?v=20261223d"></script>
 </body>
 </html>

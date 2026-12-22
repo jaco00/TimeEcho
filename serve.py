@@ -43,11 +43,14 @@ ADMIN_FILE = "admin.json"
 DELETE_FILE = "delete.json"
 COVER_FILE = "cover.json"
 FAVORITES_FILE = "favorites.txt"  # 位于 .albumdata，生成器据此写 layout.json 的 favorite
+MOVES_FILE = "moves.json"  # 位于 .albumdata，记录网页把照片移入新相册后的 rel 映射
 RECYCLE_DIR = "recyclebin"  # 位于 .albumdata/recyclebin
 ADMIN_COOKIE = "pa_admin"
 SESSION_HOURS = 12
 MAX_BATCH = 500
 MAX_ZIP_BYTES = 4 * 1024 * 1024 * 1024
+_WIN_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
+                       *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 _ADMIN_LOCK = threading.Lock()      # 保护 delete.json 的读-改-写
 _FAV_LOCK = threading.Lock()        # 保护 favorites.txt 的读-改-写
@@ -392,6 +395,7 @@ def _reload_album_paths(source: Path) -> None:
         H.delete_path = data / DELETE_FILE
         H.cover_path = data / COVER_FILE
         H.favorites_path = data / FAVORITES_FILE
+        H.moves_path = data / MOVES_FILE
         H.recycle_path = data / RECYCLE_DIR
         H.info_cache_path = cache / "info_cache.json"
     with _STORAGE_LOCK:
@@ -414,6 +418,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
     delete_path: Path
     cover_path: Path
     favorites_path: Path
+    moves_path: Path
     recycle_path: Path
 
     def log_message(self, fmt, *args):
@@ -654,15 +659,38 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         try:
             raw = json.loads(self.delete_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+                if not isinstance(raw.get("purged"), list):
+                    raw["purged"] = []
+                if not isinstance(raw.get("deleted_dirs"), list):
+                    raw["deleted_dirs"] = []
                 return raw
         except Exception:  # noqa: BLE001
             pass
-        return {"version": 1, "items": []}
+        return {"version": 1, "items": [], "purged": [], "deleted_dirs": []}
 
     def _write_delete(self, obj: dict) -> None:
-        tmp = self.delete_path.with_suffix(self.delete_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.delete_path)
+        """原子写 delete.json；Windows 下轮询偶发占用，重试避免中断删除任务。"""
+        payload = json.dumps(obj, ensure_ascii=False, indent=2)
+        for i in range(40):
+            tmp = self.delete_path.with_name(
+                f"{self.delete_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, self.delete_path)
+                return
+            except PermissionError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        raise OSError("delete.json 被占用，写入失败")
 
     # ---- 回收站清单：以 rel 为主键，独立于 layout（重建相册后仍能显示） ----
     # 被删照片的原图在 .albumdata/recyclebin，元数据/缩略图可能已被重建清掉，
@@ -721,6 +749,17 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         if str(src) != str(root) and not str(src).startswith(str(root) + os.sep):
             return None
         return src if src.is_file() else None
+
+    def _trash_dir_resolve(self, rel: str) -> Path | None:
+        """把 rel 解析为回收站内的安全目录路径，防目录穿越。"""
+        rel = str(rel or "").replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            return None
+        src = (self.recycle_path / rel).resolve()
+        root = self.recycle_path.resolve()
+        if str(src) == str(root) or not str(src).startswith(str(root) + os.sep):
+            return None
+        return src if src.is_dir() else None
 
     def _ensure_trash_thumb(self, rel: str) -> Path | None:
         """从回收站原图现场生成 webp 缩略图（带缓存）。失败返回 None。"""
@@ -797,7 +836,26 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             })
         # 按删除时间倒序，最近删的在前
         items.sort(key=lambda x: x.get("deleted_at", ""), reverse=True)
-        return json.dumps({"ok": True, "items": items}, ensure_ascii=False).encode("utf-8")
+        dirs: list[dict] = []
+        for d in data.get("deleted_dirs", []):
+            if not isinstance(d, dict):
+                continue
+            rel = str(d.get("rel") or "")
+            trash_rel = str(d.get("trash_rel") or rel)
+            if not rel or self._trash_dir_resolve(trash_rel) is None:
+                continue
+            cover_rel = str(d.get("cover_rel") or "")
+            deleted_at = str(d.get("deleted_at") or "")
+            dirs.append({
+                "name": str(d.get("name") or Path(rel).name),
+                "rel": rel,
+                "deleted_at": deleted_at,
+                "day": deleted_at[:10],
+                "count": int(d.get("count") or 0),
+                "thumb": ("/api/admin/trash-thumb?rel=" + urllib.parse.quote(cover_rel, safe="")) if cover_rel else "",
+            })
+        dirs.sort(key=lambda x: x.get("deleted_at", ""), reverse=True)
+        return json.dumps({"ok": True, "items": items, "dirs": dirs}, ensure_ascii=False).encode("utf-8")
 
     def _read_cover(self) -> dict:
         try:
@@ -812,6 +870,39 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         tmp = self.cover_path.with_suffix(self.cover_path.suffix + ".tmp")
         tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.cover_path)
+
+    def _read_moves(self) -> dict:
+        try:
+            raw = json.loads(self.moves_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("moves"), dict):
+                return raw
+        except Exception:  # noqa: BLE001
+            pass
+        return {"version": 1, "moves": {}}
+
+    def _write_moves(self, obj: dict) -> None:
+        """原子写 moves.json；Windows 下轮询偶发占用，重试避免中断批量移动。"""
+        payload = json.dumps(obj, ensure_ascii=False, indent=2)
+        for i in range(40):
+            tmp = self.moves_path.with_name(
+                f"{self.moves_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, self.moves_path)
+                return
+            except PermissionError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        raise OSError("moves.json 被占用，写入失败")
 
     def _safe_rel(self, rel: str) -> Path | None:
         """把 strings.json 的相对路径解析到原图目录内，越界返回 None。"""
@@ -904,6 +995,12 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 info_by_rel.setdefault(p, (i, str(names[i] or "") if i < len(names) else "",
                                            str(lives[i] or "") if i < len(lives) else "",
                                            str(thumbs[i] or "") if i < len(thumbs) else ""))
+        # 照片移入相册后前端按新 rel 操作；给映射补上新 rel 的索引信息。
+        moves = self._read_moves().get("moves", {})
+        for p, info in list(info_by_rel.items()):
+            to = moves.get(p)
+            if to and to != p:
+                info_by_rel.setdefault(to, info)
         targets: list[tuple[str, int, str, str, str]] = []
         if rels:
             for rel in rels:
@@ -932,6 +1029,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 dst = self.recycle_path / rel
                 extras: list[str] = []
                 if extra_rel:
+                    extra_rel = moves.get(extra_rel, extra_rel)
                     extra_src = self._safe_rel(extra_rel)
                     if extra_src and extra_src.is_file():
                         extras.append(extra_rel)
@@ -1013,8 +1111,9 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                                 if edst.exists():
                                     edst = edst.with_name(f"{edst.stem}~restored{int(time.time())}{edst.suffix}")
                                 shutil.move(str(esrc), str(edst))
-                        # 缩略图跟着搬回相册 .cache/thumbnail/，恢复后照片墙立即显示
-                        self._restore_thumb_from_trash(rel, str(d.get("thumb_rel") or ""))
+                        # 缩略图跟着搬回相册 .cache/thumbnail/<rel>.thumb.webp，恢复后立即显示；
+                        # 移入相册后的照片 rel 已变，不能用删除时记下的旧 thumb_rel。
+                        self._restore_thumb_from_trash(rel, rel + ".thumb.webp")
                         restored.append(rel)
                     except OSError as exc:  # noqa: BLE001
                         missing.append(f"{rel} ({exc})")
@@ -1026,6 +1125,125 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             self._write_delete(data)
         self._json_no_store({"ok": True, "restored": restored, "missing": missing,
                              "trash_count": len(keep)})
+
+    def api_purge(self) -> None:
+        """永久删除回收站照片：删原图 + 缩略图，exif 附属文件先保留。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "未登录"}, 401)
+            return
+        body = self._body_json()
+        rels = body.get("rels") if isinstance(body.get("rels"), list) else []
+        rels = [str(x).replace("\\", "/").lstrip("/") for x in rels if isinstance(x, str)][:MAX_BATCH]
+        if not rels:
+            self._json_no_store({"ok": False, "error": "没有选中照片"})
+            return
+        wanted = set(rels)
+        with _ADMIN_LOCK:
+            data = self._read_delete()
+            keep: list[dict] = []
+            purged: list[str] = []
+            missing: list[str] = []
+            purged_set = {str(x) for x in data.get("purged", []) if isinstance(x, str)}
+            for d in data["items"]:
+                if not isinstance(d, dict):
+                    keep.append(d)
+                    continue
+                rel = str(d.get("rel") or "")
+                if rel not in wanted:
+                    keep.append(d)
+                    continue
+                # 原图与回收站缩略图彻底删除；.cache 里可能残留的旧缩略图也一并清掉。
+                # extras（XMP/EXIF 附属文件）暂不删，避免误伤难以恢复的元数据。
+                try:
+                    src = self._trash_resolve(rel)
+                    if src is not None:
+                        src.unlink()
+                    thumb = self._trash_thumb_path(rel)
+                    if thumb.is_file():
+                        thumb.unlink()
+                    cached = self._safe_thumb_dest(str(d.get("thumb_rel") or ""))
+                    if cached is not None and cached.is_file():
+                        cached.unlink()
+                except OSError as exc:  # noqa: BLE001
+                    missing.append(f"{rel} ({exc})")
+                    keep.append(d)
+                    continue
+                purged.append(rel)
+                purged_set.add(rel)
+            if purged:
+                data["items"] = keep
+                data["purged"] = sorted(purged_set)
+                self._write_delete(data)
+            else:
+                data["items"] = keep
+        self._json_no_store({"ok": True, "purged": purged, "missing": missing,
+                             "trash_count": len(data["items"])})
+
+    def api_trash_empty(self) -> None:
+        """永久清空回收站：所有照片 + 已删除相册目录及其缩略图，写墓碑防止旧索引复活。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "未登录"}, 401)
+            return
+        with _ADMIN_LOCK:
+            data = self._read_delete()
+            purged_set = {str(x) for x in data.get("purged", []) if isinstance(x, str)}
+            failures: list[str] = []
+            purged_photos = 0
+            for d in data.get("items", []):
+                if not isinstance(d, dict):
+                    continue
+                rel = str(d.get("rel") or "")
+                if not rel:
+                    continue
+                try:
+                    src = self._trash_resolve(rel)
+                    if src is not None:
+                        src.unlink()
+                    thumb = self._trash_thumb_path(rel)
+                    if thumb.is_file():
+                        thumb.unlink()
+                    cached = self._safe_thumb_dest(str(d.get("thumb_rel") or ""))
+                    if cached is not None and cached.is_file():
+                        cached.unlink()
+                except OSError as exc:  # noqa: BLE001
+                    failures.append(f"{rel} ({exc})")
+                    continue
+                purged_set.add(rel)
+                purged_photos += 1
+            data["items"] = []
+            purged_albums = 0
+            for entry in list(data.get("deleted_dirs", [])):
+                if not isinstance(entry, dict):
+                    continue
+                rel = str(entry.get("rel") or "").replace("\\", "/").rstrip("/")
+                src = self._trash_dir_resolve(str(entry.get("trash_rel") or ""))
+                if src is not None:
+                    prefix = str(entry.get("rel") or rel).rstrip("/")
+                    for f in src.rglob("*"):
+                        if f.is_file():
+                            try:
+                                p_rel = f.resolve().relative_to(src.resolve()).as_posix()
+                                tp = self._trash_thumb_path(prefix + "/" + p_rel)
+                                if tp.is_file():
+                                    tp.unlink()
+                            except (OSError, ValueError):  # noqa: BLE001
+                                pass
+                    if entry.get("cover_rel"):
+                        tp = self._trash_thumb_path(str(entry["cover_rel"]))
+                        if tp.is_file():
+                            try:
+                                tp.unlink()
+                            except OSError:  # noqa: BLE001
+                                pass
+                    shutil.rmtree(src, ignore_errors=True)
+                if rel:
+                    purged_set.add(rel + "/")
+                purged_albums += 1
+            data["deleted_dirs"] = []
+            data["purged"] = sorted(purged_set)
+            self._write_delete(data)
+        self._json_no_store({"ok": True, "purged_photos": purged_photos,
+                             "purged_albums": purged_albums, "failures": failures})
 
     def api_cover(self) -> None:
         """设置/清除相册封面。写 cover.json（持久化数据）。
@@ -1062,6 +1280,382 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             self._write_cover(data)
         self._json_no_store({"ok": True, "album": name, "cover": rel_clean or None})
 
+    def _album_root_name(self) -> str:
+        """相册目录名，取自 config.json 的 album.root 最后一段；与 gen_album.py 一致。"""
+        try:
+            cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+            raw = str((cfg.get("album") or {}).get("root") or "albums")
+        except Exception:  # noqa: BLE001
+            raw = "albums"
+        name = Path(raw.replace("\\", "/")).name
+        return name if name and name not in (".", "..") else "albums"
+
+    def albums_payload(self) -> bytes:
+        """磁盘上 albums/ 的直接子目录名 + 网页移入相册的 rel 映射。
+
+        含刚创建、尚未进 albums.json 的空相册；moves 让前端在不跑全量生成器的情况下
+        把旧索引里的 rel 改成新路径，照片立即出现在新相册、从原视图消失。
+        """
+        root_name = self._album_root_name()
+        root = self.photos / root_name
+        names = []
+        if root.is_dir():
+            for p in root.iterdir():
+                if p.is_dir() and not p.name.startswith("."):
+                    names.append(p.name)
+        names.sort(key=lambda s: s.casefold())
+        moves = self._read_moves().get("moves", {})
+        return json.dumps({"ok": True, "albums": names, "moves": moves,
+                           "albumRoot": root_name}, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _clean_rels(raw: object) -> list[str]:
+        out: list[str] = []
+        for x in (raw if isinstance(raw, list) else [])[:MAX_BATCH]:
+            if not isinstance(x, str):
+                continue
+            r = x.strip().replace("\\", "/").lstrip("/")
+            if r and ".." not in r.split("/") and r not in out:
+                out.append(r)
+        return out
+
+    def _move_photos_into_album(self, root_name: str, name: str, target: Path,
+                                rels: list[str]) -> tuple[list[dict], list[str]]:
+        """把选中照片搬到 albums/<name>/：原图 + 附属视频 + 缩略图 + rel 映射 + 收藏。
+
+        调用方须持 _ADMIN_LOCK 且 target 已存在。新建相册与移入已有相册共用此逻辑。
+        """
+        # 读旧索引的 liveVideos / thumbs，搬家时一起带上附属文件与现成缩略图。
+        info_by_rel: dict[str, tuple[str, str]] = {}
+        try:
+            strings = json.loads((self.cache / "strings.json").read_text(encoding="utf-8"))
+            paths = strings.get("paths") or []
+            lives = strings.get("liveVideos") or []
+            thumbs = strings.get("thumbs") or []
+            for i, p in enumerate(paths):
+                p = str(p or "").replace("\\", "/")
+                if p:
+                    info_by_rel.setdefault(p, (
+                        str(lives[i] or "") if i < len(lives) else "",
+                        str(thumbs[i] or "") if i < len(thumbs) else "",
+                    ))
+        except Exception:  # noqa: BLE001
+            pass
+
+        moved: list[dict] = []
+        missing: list[str] = []
+        stamp = int(time.time())
+        moves_data = self._read_moves()
+        moves = moves_data["moves"]
+        target_resolved = target.resolve()
+        for rel in rels:
+            src = self._safe_rel(rel)
+            if src is None or not src.is_file() or target_resolved in src.parents:
+                missing.append(rel)
+                continue
+            dst = target / src.name
+            for attempt in range(10):
+                if not dst.exists():
+                    break
+                dst = dst.with_name(f"{dst.stem}~{stamp + attempt}{dst.suffix}")
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+            except OSError as exc:  # noqa: BLE001
+                missing.append(f"{rel} ({exc})")
+                continue
+            new_rel = f"{root_name}/{name}/{dst.name}"
+            extra_rel, thumb_rel = info_by_rel.get(rel, ("", ""))
+            # 动态照片的附属视频跟着搬，并同步 rel 映射
+            if extra_rel:
+                esrc = self._safe_rel(extra_rel)
+                if esrc is not None and esrc.is_file():
+                    edst = target / esrc.name
+                    if edst.exists():
+                        edst = edst.with_name(f"{edst.stem}~{stamp}{edst.suffix}")
+                    try:
+                        shutil.move(str(esrc), str(edst))
+                        moves[extra_rel] = f"{root_name}/{name}/{edst.name}"
+                    except OSError:
+                        pass
+            # 缩略图跟着搬（镜像路径 <rel>.thumb.webp）；缺失时从刚搬好的原图补一张
+            new_thumb_rel = f"{new_rel}.thumb.webp"
+            td = self.thumb / new_thumb_rel
+            ts = self._safe_thumb_dest(thumb_rel or (rel + ".thumb.webp"))
+            try:
+                if ts is not None and ts.is_file():
+                    td.parent.mkdir(parents=True, exist_ok=True)
+                    if not td.exists():
+                        shutil.move(str(ts), str(td))
+                elif not td.is_file():
+                    from PIL import Image, ImageOps
+                    with Image.open(dst) as im:
+                        im = ImageOps.exif_transpose(im)
+                        im.thumbnail((600, 600), Image.LANCZOS)
+                        if im.mode not in ("RGB", "L"):
+                            im = im.convert("RGB")
+                        td.parent.mkdir(parents=True, exist_ok=True)
+                        im.save(td, "WEBP", quality=78, method=4)
+            except Exception:  # noqa: BLE001
+                new_thumb_rel = ""
+            moves[rel] = new_rel
+            moved.append({"from": rel, "to": new_rel, "thumb": new_thumb_rel})
+
+        if moved:
+            self._write_moves(moves_data)
+            # 收藏清单以 rel 为主键，同步改到新位置，避免收藏夹丢图
+            fav_map = {m["from"]: m["to"] for m in moved}
+            with _FAV_LOCK:
+                favs = self._favorites_read()
+                new_favs = list(dict.fromkeys(fav_map.get(r, r) for r in favs))
+                if new_favs != favs:
+                    self._favorites_write(new_favs)
+        return moved, missing
+
+    def api_album_create(self) -> None:
+        """在 albums/ 下创建同名相册目录，并可选把选中照片（含缩略图）移入。
+
+        不处理上传：照片由用户从时间线/收藏/目录/标签等视图选中后移入，
+        原图、附属文件与缩略图一起搬家，rel 映射持久化到 .albumdata/moves.json。
+        """
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "需要管理模式密码"}, 401)
+            return
+        body = self._body_json()
+        name = body.get("name")
+        if not isinstance(name, str):
+            self._json_no_store({"ok": False, "error": "请输入相册名称"}, 400)
+            return
+        name = name.strip()
+        if not name or len(name) > 80:
+            self._json_no_store({"ok": False, "error": "相册名称需为 1–80 个字符"}, 400)
+            return
+        if (any(ch in name for ch in '<>:"/\\|?*') or any(ord(ch) < 32 for ch in name)
+                or name.startswith(".") or name.endswith(".") or name.endswith(" ")
+                or name.split(".")[0].upper() in _WIN_RESERVED_NAMES):
+            self._json_no_store({"ok": False, "error": "相册名称包含非法字符"}, 400)
+            return
+        rels = self._clean_rels(body.get("rels"))
+        root_name = self._album_root_name()
+        root = self.photos / root_name
+        target = root / name
+        with _ADMIN_LOCK:
+            if target.exists() or (root.is_dir() and any(p.name.casefold() == name.casefold() for p in root.iterdir())):
+                self._json_no_store({"ok": False, "error": "同名相册已存在"}, 409)
+                return
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                target.mkdir()
+            except OSError as exc:  # noqa: BLE001
+                self._json_no_store({"ok": False, "error": f"创建相册失败：{exc}"}, 500)
+                return
+            moved, missing = self._move_photos_into_album(root_name, name, target, rels)
+        self._json_no_store({"ok": True, "name": name, "rel": f"{root_name}/{name}",
+                             "moved": moved, "missing": missing})
+
+    @staticmethod
+    def _find_album_dir(root: Path, want: object) -> str | None:
+        """大小写不敏感匹配 albums/ 下的直接子目录，返回磁盘真实目录名。"""
+        want = str(want or "").strip()
+        if not want or not root.is_dir():
+            return None
+        for p in root.iterdir():
+            if p.is_dir() and not p.name.startswith(".") and p.name.casefold() == want.casefold():
+                return p.name
+        return None
+
+    def api_album_delete(self) -> None:
+        """把整个相册目录（原图、附属文件、缩略图）移入回收站，记录成一张相册卡片。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "需要管理模式密码"}, 401)
+            return
+        body = self._body_json()
+        root_name = self._album_root_name()
+        root = self.photos / root_name
+        with _ADMIN_LOCK:
+            actual = self._find_album_dir(root, body.get("album"))
+            if actual is None:
+                self._json_no_store({"ok": False, "error": "相册不存在"}, 404)
+                return
+            src_dir = root / actual
+            rel = f"{root_name}/{actual}"
+            dst = self.recycle_path / root_name / actual
+            if dst.exists():
+                dst = dst.with_name(f"{actual}~{int(time.time())}")
+            # 收集 .cache/thumbnail 下该相册的镜像缩略图：(照片 rel, 缩略图 rel)
+            thumb_root = self._safe_thumb_dest(rel)
+            thumb_map: list[tuple[str, str]] = []
+            if thumb_root is not None and thumb_root.is_dir():
+                for tp in thumb_root.rglob("*"):
+                    if tp.is_file() and tp.name.endswith(".thumb.webp"):
+                        t_rel = tp.resolve().relative_to(self.thumb.resolve()).as_posix()
+                        thumb_map.append((t_rel[:-len(".thumb.webp")], t_rel))
+            count = sum(1 for f in src_dir.rglob("*") if f.is_file())
+            # 封面优先手动封面，其次目录里第一张有缩略图的图片
+            in_thumbs = sorted(p for p, _ in thumb_map if p.startswith(rel + "/"))
+            cover_rel = str(self._read_cover().get("albums", {}).get(actual) or "").replace("\\", "/").lstrip("/")
+            if cover_rel not in in_thumbs:
+                cover_rel = next((p for p in in_thumbs
+                                  if p.lower().endswith((".jpg", ".jpeg", ".png", ".avif", ".webp", ".heic"))), "")
+                if not cover_rel:
+                    cover_rel = in_thumbs[0] if in_thumbs else ""
+            if cover_rel.startswith(rel + "/") and dst.name != actual:
+                cover_rel = f"{root_name}/{dst.name}/" + cover_rel[len(rel) + 1:]
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src_dir), str(dst))
+            except OSError as exc:  # noqa: BLE001
+                self._json_no_store({"ok": False, "error": f"移动相册失败：{exc}"}, 500)
+                return
+            # 缩略图跟着进回收站 .thumbs/（与照片 rel 哈希对应），并清掉 .cache 里的旧目录
+            for p_rel, t_rel in thumb_map:
+                tp = self._safe_thumb_dest(t_rel)
+                if tp is None or not tp.is_file():
+                    continue
+                tdst = self._trash_thumb_path(p_rel)
+                try:
+                    tdst.parent.mkdir(parents=True, exist_ok=True)
+                    if not tdst.exists():
+                        shutil.move(str(tp), str(tdst))
+                    else:
+                        tp.unlink()
+                except OSError:  # noqa: BLE001
+                    pass
+            if thumb_root is not None and thumb_root.is_dir():
+                shutil.rmtree(thumb_root, ignore_errors=True)
+            trash_rel = dst.resolve().relative_to(self.recycle_path.resolve()).as_posix()
+            data = self._read_delete()
+            data["deleted_dirs"].append({
+                "name": actual, "rel": rel, "trash_rel": trash_rel,
+                "deleted_at": datetime.now().isoformat(timespec="seconds"),
+                "count": count, "cover_rel": cover_rel,
+            })
+            self._write_delete(data)
+        self._json_no_store({"ok": True, "name": actual, "rel": rel, "count": count})
+
+    def api_album_restore(self) -> None:
+        """从回收站恢复整个相册目录与缩略图。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "需要管理模式密码"}, 401)
+            return
+        body = self._body_json()
+        rel = str(body.get("rel") or "").replace("\\", "/").lstrip("/")
+        if not rel:
+            self._json_no_store({"ok": False, "error": "请选择相册"}, 400)
+            return
+        with _ADMIN_LOCK:
+            data = self._read_delete()
+            idx = next((i for i, d in enumerate(data["deleted_dirs"])
+                        if isinstance(d, dict) and str(d.get("rel") or "") == rel), -1)
+            if idx < 0:
+                self._json_no_store({"ok": False, "error": "回收站里没有这个相册"}, 404)
+                return
+            entry = data["deleted_dirs"][idx]
+            src = self._trash_dir_resolve(str(entry.get("trash_rel") or ""))
+            if src is None:
+                data["deleted_dirs"].pop(idx)
+                self._write_delete(data)
+                self._json_no_store({"ok": False, "error": "回收站目录已丢失"}, 404)
+                return
+            root_name = self._album_root_name()
+            root = self.photos / root_name
+            dst = root / str(entry.get("name") or src.name)
+            if dst.exists():
+                self._json_no_store({"ok": False, "error": "同名相册已存在"}, 409)
+                return
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+            except OSError as exc:  # noqa: BLE001
+                self._json_no_store({"ok": False, "error": f"恢复相册失败：{exc}"}, 500)
+                return
+            for f in dst.rglob("*"):
+                if f.is_file():
+                    p_rel = f.resolve().relative_to(self.photos.resolve()).as_posix()
+                    ts = self._trash_thumb_path(p_rel)
+                    td = self._safe_thumb_dest(p_rel + ".thumb.webp")
+                    if ts.is_file() and td is not None:
+                        try:
+                            td.parent.mkdir(parents=True, exist_ok=True)
+                            if not td.exists():
+                                shutil.move(str(ts), str(td))
+                        except OSError:  # noqa: BLE001
+                            pass
+            data["deleted_dirs"].pop(idx)
+            self._write_delete(data)
+        self._json_no_store({"ok": True, "name": dst.name, "rel": f"{root_name}/{dst.name}"})
+
+    def api_album_purge(self) -> None:
+        """永久删除回收站里的相册目录与缩略图，写墓碑防止旧索引里复活。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "需要管理模式密码"}, 401)
+            return
+        body = self._body_json()
+        rel = str(body.get("rel") or "").replace("\\", "/").lstrip("/")
+        if not rel:
+            self._json_no_store({"ok": False, "error": "请选择相册"}, 400)
+            return
+        with _ADMIN_LOCK:
+            data = self._read_delete()
+            idx = next((i for i, d in enumerate(data["deleted_dirs"])
+                        if isinstance(d, dict) and str(d.get("rel") or "") == rel), -1)
+            if idx < 0:
+                self._json_no_store({"ok": False, "error": "回收站里没有这个相册"}, 404)
+                return
+            entry = data["deleted_dirs"][idx]
+            src = self._trash_dir_resolve(str(entry.get("trash_rel") or ""))
+            if src is not None:
+                prefix = str(entry.get("rel") or rel).rstrip("/")
+                for f in src.rglob("*"):
+                    if f.is_file():
+                        p_rel = f.resolve().relative_to(src.resolve()).as_posix()
+                        tp = self._trash_thumb_path(prefix + "/" + p_rel)
+                        if tp.is_file():
+                            try:
+                                tp.unlink()
+                            except OSError:
+                                pass
+                if entry.get("cover_rel"):
+                    tp = self._trash_thumb_path(str(entry["cover_rel"]))
+                    if tp.is_file():
+                        try:
+                            tp.unlink()
+                        except OSError:
+                            pass
+                shutil.rmtree(src, ignore_errors=True)
+            purged = set(str(x) for x in data.get("purged", []) if isinstance(x, str))
+            purged.add(str(entry.get("rel") or rel).rstrip("/") + "/")
+            data["purged"] = sorted(purged)
+            data["deleted_dirs"].pop(idx)
+            self._write_delete(data)
+        self._json_no_store({"ok": True, "name": str(entry.get("name") or ""), "rel": rel})
+
+    def api_album_move(self) -> None:
+        """把选中照片移入已存在的相册（albums/<name>/），不新建目录。"""
+        if not self.is_admin():
+            self._json_no_store({"ok": False, "error": "需要管理模式密码"}, 401)
+            return
+        body = self._body_json()
+        want = body.get("album")
+        rels = self._clean_rels(body.get("rels"))
+        if not isinstance(want, str) or not want.strip():
+            self._json_no_store({"ok": False, "error": "请选择相册"}, 400)
+            return
+        if not rels:
+            self._json_no_store({"ok": False, "error": "没有选中照片"}, 400)
+            return
+        root_name = self._album_root_name()
+        root = self.photos / root_name
+        with _ADMIN_LOCK:
+            # 只接受 albums/ 下的直接子目录，按大小写不敏感匹配到磁盘真实名字
+            actual = self._find_album_dir(root, want)
+            if actual is None:
+                self._json_no_store({"ok": False, "error": "相册不存在"}, 404)
+                return
+            moved, missing = self._move_photos_into_album(root_name, actual, root / actual, rels)
+        self._json_no_store({"ok": True, "name": actual, "rel": f"{root_name}/{actual}",
+                             "moved": moved, "missing": missing})
+
     def api_download(self) -> None:
         if not self.is_admin():
             self._json_no_store({"ok": False, "error": "未登录"}, 401)
@@ -1082,6 +1676,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             return
         paths = strings.get("paths") or []
         lives = strings.get("liveVideos") or []
+        moves = self._read_moves().get("moves", {})
         # 回收站里的不下载（原图已被移走，本来也读不到）
         trashed = {str(d.get("rel", "")) for d in self._read_delete()["items"] if isinstance(d, dict)}
 
@@ -1097,7 +1692,8 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                     if rid < 0 or rid >= len(paths):
                         continue
                     rel = str(paths[rid] or "")
-                    src = self._safe_rel(rel) if rel and rel not in trashed else None
+                    real_rel = moves.get(rel, rel)
+                    src = self._safe_rel(real_rel) if real_rel and rel not in trashed else None
                     if not src or not src.is_file():
                         skipped.append(rel)
                         continue
@@ -1109,9 +1705,10 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                     added += 1
                     # 动态照片把配对视频一起打包
                     if rid < len(lives) and lives[rid]:
-                        extra = self._safe_rel(str(lives[rid]))
+                        extra_rel = moves.get(str(lives[rid]), str(lives[rid]))
+                        extra = self._safe_rel(extra_rel)
                         if extra and extra.is_file() and total + extra.stat().st_size <= MAX_ZIP_BYTES:
-                            zf.write(extra, arcname=str(lives[rid]).replace("\\", "/"))
+                            zf.write(extra, arcname=extra_rel.replace("\\", "/"))
                             total += extra.stat().st_size
             tmp.flush()
             tmp.close()
@@ -1160,7 +1757,14 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             "/api/admin/logout": self.api_logout,
             "/api/admin/recycle": self.api_recycle,
             "/api/admin/restore": self.api_restore,
+            "/api/admin/purge": self.api_purge,
+            "/api/admin/trash-empty": self.api_trash_empty,
             "/api/admin/cover": self.api_cover,
+            "/api/admin/album-create": self.api_album_create,
+            "/api/admin/album-move": self.api_album_move,
+            "/api/admin/album-delete": self.api_album_delete,
+            "/api/admin/album-restore": self.api_album_restore,
+            "/api/admin/album-purge": self.api_album_purge,
             "/api/admin/download": self.api_download,
             "/api/favorites": self.api_favorites_set,
             "/api/tools/start": self.api_tools_start,
@@ -2312,6 +2916,15 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             return io.BytesIO(payload)
+        if parsed.path == "/api/albums":
+            payload = self.albums_payload()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return io.BytesIO(payload)
         if parsed.path == "/api/tags":
             payload = self.tags_payload()
             self.send_response(200)
@@ -2407,6 +3020,7 @@ def build_handler(site, data, cache, thumb, photos, prefix, cfg_path):
     H.delete_path = data / DELETE_FILE
     H.cover_path = data / COVER_FILE
     H.favorites_path = data / FAVORITES_FILE
+    H.moves_path = data / MOVES_FILE
     H.recycle_path = data / RECYCLE_DIR
     return H
 
@@ -2506,7 +3120,7 @@ def main():
     try:
         delete_file = data / DELETE_FILE
         if not delete_file.exists():
-            delete_file.write_text(json.dumps({"version": 1, "items": []},
+            delete_file.write_text(json.dumps({"version": 1, "items": [], "purged": []},
                                               ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass

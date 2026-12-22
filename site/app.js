@@ -35,6 +35,9 @@
     mapZoom: 6,
     mapData: null,
     favSet: new Set(),
+    favSnapshot: null,  // 收藏夹当前页的快照：进入时定格，取消收藏不立即移出列表
+    regions: null,      // 地区卡片缓存（按当前语言生成）
+    regionFilter: null, // 当前选中的地区 key，null 表示显示地区卡片墙
     ui: null,            // {zoom_levels, default_zoom, target_row_height}，来自 config.json
     zoom: 100,           // 照片墙缩放档位（百分比）
     cap: true,           // 是否显示图下信息（顶栏开关，localStorage 记忆）
@@ -42,12 +45,18 @@
     wall: null,          // 虚拟滚动的预计算布局 {groups:[{label,rows,y,h,count}],totalH,width,topPad}
     exif: null,          // 静态 exif.json 的 items 数组（下标=照片 id），首次点 Info 时懒加载
     deleted: new Set(),  // 回收站里的 rel 相对路径（稳定主键，重建相册后依然对得上）
+    deletedDirs: new Set(),  // 回收站里的相册目录前缀（albums/<name>/）
+    purgedDirs: new Set(),   // 永久删除的相册目录前缀墓碑
     trashItems: [],      // 回收站虚拟 item（来自 /api/admin/trash-list，按 rel）
+    trashDirs: [],       // 回收站里的相册卡片（来自 trash-list 的 dirs）
     covers: {},          // 相册名 -> 原图相对路径（来自 /data/cover.json，手动封面）
     admin: false,        // 是否已进入管理模式
     adminEnabled: false, // 服务端是否设置了管理密码
     selected: new Set(), // 管理模式选中的 id
     lastAnchor: null,    // Shift 连选的起点 id
+    diskAlbums: [],      // 磁盘上 albums/ 下的直接子目录名，来自 /api/albums
+    albumRoot: 'albums', // 相册根目录名（取 config.json 的 album.root 末段）
+    moves: {},           // 旧 rel -> 移入新相册后的新 rel（来自 /api/albums，持久化在 .albumdata/moves.json）
     tags: [],            // 有照片的标签 [{id,name,count}]，来自 /api/tags
     tagId: '',           // 当前选中的标签 id
     tagRels: null,       // 当前标签的 rel 数组（稳定主键）
@@ -182,21 +191,29 @@
     loadStorage();  // 与照片元数据并行，各自容错
     setInterval(loadStorage, 60000);  // 60s 心跳：刷新磁盘占用并更新在线圆点
     try {
-      const [binRes, strRes, albRes, uiRes, vidRes] = await Promise.all([
+      const [binRes, strRes, albRes, uiRes, vidRes, diskRes] = await Promise.all([
         fetch(`/data/layout.bin?t=${Date.now()}`),
         fetch(`/data/strings.json?t=${Date.now()}`),
         fetch(`/data/albums.json?t=${Date.now()}`),
         fetch(`/data/ui.json?t=${Date.now()}`),
         fetch(`/data/videos.json?t=${Date.now()}`),
+        fetch('/api/albums', {cache: 'no-store'}),
       ]);
+      try {
+        const dj = diskRes.ok ? await diskRes.json() : {};
+        state.diskAlbums = dj.albums || [];
+        state.moves = dj.moves || {};
+        state.albumRoot = dj.albumRoot || 'albums';
+      } catch (_) { state.diskAlbums = []; state.moves = {}; }
       // 回收站清单与服务端管理状态：缺失时按空处理，不影响相册正常浏览。
       try {
         const delRes = await fetch(`/data/delete.json?t=${Date.now()}`);
         if (delRes.ok) {
           const del = await delRes.json();
           // rel 是稳定主键：重建相册后 id 会漂移，绝不能用 id 判断被删状态。
-          state.deleted = new Set((del.items || [])
-            .map((x) => (typeof x.rel === 'string' ? x.rel.replace(/\\/g, '/') : ''))
+          // purged 是永久删除墓碑：旧索引里仍有这些 rel，继续隐藏避免坏图。
+          state.deleted = new Set([...(del.items || []), ...(del.purged || [])]
+            .map((x) => (typeof x === 'string' ? x.replace(/\\/g, '/') : (typeof x?.rel === 'string' ? x.rel.replace(/\\/g, '/') : '')))
             .filter(Boolean));
         }
       } catch (_) { state.deleted = new Set(); }
@@ -223,6 +240,7 @@
         state.strings = await strRes.json();
         state.albums = (await albRes.json()).albums;
       }
+      mergeDiskAlbums();
       // UI 参数由 serve.py 直接读 config.json 提供，改配置刷新页面就生效，不用重跑生成器。
       try {
         state.ui = uiRes.ok ? await uiRes.json() : null;
@@ -305,6 +323,10 @@
         state.videos = (vd.items || []).map((v) => state.byId.get(v.id)).filter(Boolean);
       } catch (_) { state.videos = []; }
       await loadFavorites();
+      // 从其他视图挑照片建相册后，旧索引里的 rel 已过时：按 moves.json 在内存里纠正路径，
+      // 再按 src 前缀重算相册数量与封面，无需重跑全量生成器。
+      applyMoveMap();
+      syncAlbumStats();
 
       // 服务端已有有效 Cookie 时恢复管理模式（刷新页面不丢失）
       try {
@@ -335,9 +357,13 @@
 
   function refreshDeleted() {
     return fetch(`/data/delete.json?t=${Date.now()}`).then((r) => r.json()).then((del) => {
-      state.deleted = new Set((del.items || [])
-        .map((x) => (typeof x.rel === 'string' ? x.rel.replace(/\\/g, '/') : ''))
-        .filter(Boolean));
+      // purged 是永久删除留下的墓碑：原图已不在相册，但旧索引里还有条目，继续隐藏避免坏图。
+      // 末尾带 / 的是整个相册目录的墓碑，单独放进 purgedDirs 按前缀隐藏。
+      const all = [...(del.items || []), ...(del.purged || [])]
+        .map((x) => (typeof x === 'string' ? x.replace(/\\/g, '/') : (typeof x?.rel === 'string' ? x.rel.replace(/\\/g, '/') : '')))
+        .filter(Boolean);
+      state.purgedDirs = new Set(all.filter((x) => x.endsWith('/')));
+      state.deleted = new Set(all.filter((x) => !x.endsWith('/')));
     }).catch(() => {});
   }
 
@@ -348,11 +374,26 @@
     let bytes = 0;
     if (n) for (const id of state.selected) bytes += state.byId?.get(id)?.size || 0;
     $('#selSize').textContent = bytes ? '· ' + fmtSize(bytes) : '';
+    $('#selAlbum').classList.toggle('hidden', trash);
     $('#selRecycle').classList.toggle('hidden', trash);
+    $('#selPurge').classList.toggle('hidden', !trash);
     $('#selRestore').classList.toggle('hidden', !trash);
     // 设为封面：管理模式在相册内、恰好选中一张时可用。
-    const inAlbum = state.view === 'albums' && state.albumFilter > 0;
+    const inAlbum = state.view === 'albums' && !!currentAlbum()?.name;
     $('#selCover').classList.toggle('hidden', !(state.admin && inAlbum && n === 1));
+    // 顶栏最右侧三点菜单：管理模式进入具体相册时收「删除相册」，回收站内收「清空垃圾桶」。
+    const inTrash = state.view === 'trash';
+    const showMore = state.admin && (inAlbum || inTrash);
+    $('#albumMoreWrap').classList.toggle('hidden', !showMore);
+    $('#albumBackBtn').classList.toggle('hidden', !inAlbum);
+    $('#albumMoreSep').classList.toggle('hidden', !inAlbum);
+    $('#delAlbumBtn').classList.toggle('hidden', !inAlbum);
+    $('#emptyTrashBtn').classList.toggle('hidden', !inTrash);
+    if (inTrash) {
+      const n = (state.trashItems?.length || 0) + (state.trashDirs?.length || 0);
+      $('#emptyTrashBtn').disabled = !n;
+    }
+    if (!showMore) closeAlbumMore();
     selBar.classList.toggle('hidden', !state.admin || !n);
   }
 
@@ -393,9 +434,18 @@
     btn.setAttribute('aria-pressed', state.admin ? 'true' : 'false');
   }
 
+  // 回收站常驻显示：未登录时置灰并提示需要管理密码，登录后恢复可点。
+  function syncTrashTab() {
+    const tab = $('#trashTab');
+    tab.classList.toggle('disabled', !state.admin);
+    tab.setAttribute('aria-disabled', state.admin ? 'false' : 'true');
+    tab.title = state.admin ? t("Trash")
+      : (state.adminEnabled ? t("Admin password required") : t("Set an admin password first"));
+  }
+
   function syncAdminUI() {
     syncAdminButton();
-    $('#trashTab').classList.toggle('hidden', !state.admin);
+    syncTrashTab();
     syncLbTrash();
     if (!state.admin) {
       clearSelection();
@@ -408,6 +458,10 @@
   }
 
   function switchView(view) {
+    // 收藏夹用进入时的快照：本次停留期间取消收藏不重排，下次进入才按最新收藏刷新。
+    if (view === 'favorites') state.favSnapshot = new Set(state.favSet);
+    else if (state.view === 'favorites') state.favSnapshot = null;
+    if (view === 'regions') { state.regionFilter = null; state.regions = null; }
     state.view = view;
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
     clearSelection();
@@ -443,8 +497,8 @@
       state.admin = true;
       $('#adminModal').classList.add('hidden');
       syncAdminButton();
+      syncTrashTab();
       selBar.classList.remove('hidden');
-      $('#trashTab').classList.remove('hidden');
       syncLbTrash();
       if (importTool.pending) {
         importTool.pending = false;
@@ -468,9 +522,9 @@
     } catch (_) {}
     state.admin = false;
     syncAdminButton();
+    syncTrashTab();
     clearSelection();
     selBar.classList.add('hidden');
-    $('#trashTab').classList.add('hidden');
     syncLbTrash();
     if (state.view === 'trash') switchView('timeline'); else render();
     renderImportNotice();
@@ -520,65 +574,451 @@
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body), credentials: 'same-origin',
     });
+    const ct = res.headers.get('content-type') || '';
+    // 后端还是旧进程时，新接口会返回 HTML 404 页；别把 "<!DOCTYPE" 当 JSON 解析报错。
+    if (!ct.includes('application/json')) {
+      throw new Error(t('Backend is outdated. Please restart serve.py and refresh.'));
+    }
     return await res.json();
   }
 
+  // 新建相册：Google Photos 风格弹窗。空手创建 = 空目录；从选择条进入 = 建目录并把选中照片移入。
+  function openAlbumModal(rels = null) {
+    const modal = $('#albumModal');
+    const input = $('#albumName');
+    const msg = $('#albumMsg');
+    const desc = $('#albumDesc');
+    const submitBtn = $('#albumSubmit');
+    const moving = Array.isArray(rels) && rels.length > 0;
+    input.value = '';
+    msg.textContent = '';
+    submitBtn.disabled = false;
+    desc.textContent = moving
+      ? t('Move {0} selected photos into a new folder inside albums/.', rels.length)
+      : t('Creates an empty folder inside albums/. You can move photos into it later from other views.');
+    submitBtn.textContent = moving ? t('Create & move') : t('Create');
+    modal.classList.remove('hidden');
+    setTimeout(() => input.focus(), 0);
+    const backdrop = modal.querySelector('.modal-backdrop');
+    const cancel = $('#albumCancel');
+    const close = () => {
+      modal.classList.add('hidden');
+      cancel.removeEventListener('click', close);
+      submitBtn.removeEventListener('click', onSubmit);
+      backdrop.removeEventListener('click', close);
+      input.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onEsc);
+    };
+    const onSubmit = async () => {
+      const name = input.value.trim();
+      if (!name) { msg.textContent = t('Please enter an album name'); input.focus(); return; }
+      submitBtn.disabled = true;
+      msg.textContent = '';
+      try {
+        const obj = await apiPost('/api/admin/album-create', moving ? {name, rels} : {name});
+        if (!obj.ok) { msg.textContent = obj.error || t('Operation failed'); return; }
+        close();
+        await refreshDiskAlbums();
+        applyMoveMap();
+        syncAlbumStats();
+        state.dirTree = null; state.regions = null; state.favSnapshot = null;
+        clearSelection();
+        const movedCount = (obj.moved || []).length;
+        if (moving && movedCount) {
+          const created = state.albums.find((a) => a.name === name);
+          if (created) {
+            state.view = 'albums';
+            state.albumFilter = created.id;
+            document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.view === 'albums'));
+            render();
+          } else render();
+          toast(t('Album "{0}" created with {1} photos', name, movedCount));
+        } else {
+          render();
+          toast(t('Album "{0}" created', name));
+        }
+      } catch (e) { msg.textContent = t('Request failed: ') + e; }
+      finally { submitBtn.disabled = false; }
+    };
+    const onKey = (e) => { if (e.key === 'Enter') onSubmit(); };
+    const onEsc = (e) => { if (e.key === 'Escape') close(); };
+    cancel.addEventListener('click', close);
+    submitBtn.addEventListener('click', onSubmit);
+    backdrop.addEventListener('click', close);
+    input.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onEsc);
+  }
+
+  // 把选中照片移入已存在的相册；与新建相册共用服务端搬文件逻辑。
+  async function moveRelsToAlbum(name, rels) {
+    try {
+      const obj = await apiPost('/api/admin/album-move', {album: name, rels});
+      if (!obj.ok) { toast(obj.error || t('Operation failed'), 'error'); return false; }
+      await refreshDiskAlbums();
+      applyMoveMap();
+      syncAlbumStats();
+      state.dirTree = null; state.regions = null; state.favSnapshot = null;
+      clearSelection();
+      render();
+      toast(t('Moved {0} photos to "{1}"', (obj.moved || []).length, name));
+      return true;
+    } catch (e) { toast(t('Request failed: ') + e, 'error'); return false; }
+  }
+
+  // 选择条「添加到相册」：列出已有相册卡片（可搜索），首格可直达新建相册。
+  function openAlbumPickModal(rels) {
+    const modal = $('#albumPickModal');
+    const grid = $('#albumPickGrid');
+    const search = $('#albumPickSearch');
+    const cancel = $('#albumPickCancel');
+    const backdrop = modal.querySelector('.modal-backdrop');
+    $('#albumPickDesc').textContent = t('Move {0} selected photos to an album', rels.length);
+    search.value = '';
+    let busy = false;
+    let filteredAlbums = [];
+    const close = () => {
+      modal.classList.add('hidden');
+      cancel.removeEventListener('click', close);
+      backdrop.removeEventListener('click', close);
+      search.removeEventListener('input', renderGrid);
+      search.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onEsc);
+    };
+    const pick = async (name) => {
+      if (busy) return;
+      busy = true;
+      const ok = await moveRelsToAlbum(name, rels);
+      busy = false;
+      if (ok) close();
+    };
+    const renderGrid = () => {
+      const q = search.value.trim().toLowerCase();
+      filteredAlbums = (state.albums || []).slice(1)
+        .filter((a) => a.name && (!q || a.name.toLowerCase().includes(q)))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'}));
+      grid.innerHTML = '';
+      const create = document.createElement('button');
+      create.type = 'button';
+      create.className = 'album-pick-create';
+      create.innerHTML = `<svg><use href="#i-plus"/></svg><span>${t('Create album')}</span>`;
+      create.addEventListener('click', () => { close(); openAlbumModal(rels); });
+      grid.appendChild(create);
+      for (const a of filteredAlbums) {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'album-pick-item';
+        const cover = coverURL(a.name, a.coverId);
+        const coverHtml = cover
+          ? `<img class="cover" loading="lazy" src="${cover}" alt="">`
+          : `<div class="cover empty-cover"><svg><use href="#i-image"/></svg></div>`;
+        item.innerHTML = coverHtml +
+          `<span class="pick-info"><span class="pick-name">${escapeHtml(a.name)}</span>` +
+          `<span class="pick-count">${t('{0} photos', a.count)}</span></span>`;
+        item.addEventListener('click', () => pick(a.name));
+        grid.appendChild(item);
+      }
+      if (!filteredAlbums.length) {
+        const empty = document.createElement('div');
+        empty.className = 'album-pick-empty';
+        empty.textContent = t('No matching albums');
+        grid.appendChild(empty);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Enter' && filteredAlbums.length === 1) pick(filteredAlbums[0].name);
+    };
+    const onEsc = (e) => { if (e.key === 'Escape') close(); };
+    cancel.addEventListener('click', close);
+    backdrop.addEventListener('click', close);
+    search.addEventListener('input', renderGrid);
+    search.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onEsc);
+    modal.classList.remove('hidden');
+    renderGrid();
+    setTimeout(() => search.focus(), 0);
+  }
+
   async function doSetCover() {
-    if (!state.admin || state.view !== 'albums' || state.albumFilter <= 0) return;
+    if (!state.admin || state.view !== 'albums' || !currentAlbum()?.name) return;
     const ids = [...state.selected];
     if (ids.length !== 1) return;
     const it = state.byId?.get(ids[0]);
-    const album = state.albums[state.albumFilter];
+    const album = currentAlbum();
     if (!it || !album) return;
     try {
       const obj = await apiPost('/api/admin/cover', {album: album.name, rel: it.src});
-      if (!obj.ok) { alert(obj.error || t("Setup failed")); return; }
+      if (!obj.ok) { toast(obj.error || t("Setup failed"), 'error'); return; }
       state.covers[album.name] = it.src;
       clearSelection();
-      alert(t("Cover of {0} set to the selected photo. It will be fixed after the next generation.", album.name));
-    } catch (e) { alert(t("Request failed: ") + e); }
+      toast(t("Cover of {0} set to the selected photo. It will be fixed after the next generation.", album.name));
+    } catch (e) { toast(t("Request failed: ") + e, 'error'); }
+  }
+
+  // 顶栏三点菜单：删除相册入口收在菜单里，不裸露在顶栏。
+  function closeAlbumMore() {
+    $('#albumMoreMenu').classList.add('hidden');
+    $('#albumMoreBtn').setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleAlbumMore() {
+    const menu = $('#albumMoreMenu');
+    const open = menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !open);
+    $('#albumMoreBtn').setAttribute('aria-expanded', String(open));
+  }
+
+  // 删除整个相册：把 albums/<name>/ 及缩略图一起移入回收站，回收站显示一张相册卡片。
+  async function doDeleteAlbum() {
+    const album = currentAlbum();
+    if (!state.admin || state.view !== 'albums' || !album?.name) return;
+    if (!await askConfirm({
+      title: t('Delete album "{0}"?', album.name),
+      message: t('The album folder and its photos will be moved to Trash. You can restore it later.'),
+      okText: t('Delete album'),
+      icon: '#i-trash', danger: true,
+    })) return;
+    try {
+      const obj = await apiPost('/api/admin/album-delete', {album: album.name});
+      if (!obj.ok) { toast(obj.error || t('Operation failed'), 'error'); return; }
+      state.albumFilter = 0;
+      state.dirTree = null; state.regions = null; state.favSnapshot = null;
+      clearSelection();
+      await refreshDiskAlbums();
+      await loadTrash();
+      applyMoveMap();
+      syncAlbumStats();
+      render();
+      toast(t('Album "{0}" moved to Trash', album.name));
+    } catch (e) { toast(t('Request failed: ') + e, 'error'); }
+  }
+
+  async function doRestoreTrashDir(d) {
+    try {
+      const obj = await apiPost('/api/admin/album-restore', {rel: d.rel});
+      if (!obj.ok) { toast(obj.error || t('Operation failed'), 'error'); return; }
+      await refreshDiskAlbums();
+      await loadTrash();
+      applyMoveMap();
+      syncAlbumStats();
+      state.dirTree = null; state.regions = null; state.favSnapshot = null;
+      render();
+      toast(t('Album "{0}" restored', d.name));
+    } catch (e) { toast(t('Request failed: ') + e, 'error'); }
+  }
+
+  async function doPurgeTrashDir(d) {
+    if (!await askConfirm({
+      title: t('Permanently delete album "{0}"?', d.name),
+      message: t('The album folder and its thumbnails will be permanently removed from Trash. This cannot be undone.'),
+      okText: t('Delete permanently'),
+      icon: '#i-forever', danger: true,
+    })) return;
+    try {
+      const obj = await apiPost('/api/admin/album-purge', {rel: d.rel});
+      if (!obj.ok) { toast(obj.error || t('Operation failed'), 'error'); return; }
+      await loadTrash();
+      await refreshDeleted();
+      syncAlbumStats();
+      render();
+      toast(t('Album "{0}" permanently deleted', d.name));
+    } catch (e) { toast(t('Request failed: ') + e, 'error'); }
+  }
+
+  async function doEmptyTrash() {
+    if (!state.admin || state.view !== 'trash') return;
+    const photos = state.trashItems?.length || 0;
+    const albums = state.trashDirs?.length || 0;
+    if (!photos && !albums) { toast(t('Trash is empty')); return; }
+    if (!await askConfirm({
+      title: t('Empty trash?'),
+      message: t('Permanently delete {0} photos and {1} albums from Trash. This cannot be undone.', photos, albums),
+      okText: t('Empty trash'),
+      icon: '#i-forever', danger: true,
+    })) return;
+    try {
+      let obj;
+      const res = await fetch('/api/admin/trash-empty', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: '{}', credentials: 'same-origin',
+      });
+      if ((res.headers.get('content-type') || '').includes('application/json')) {
+        obj = await res.json();
+      } else {
+        // 旧后端还没有 /api/admin/trash-empty：分批走已有接口完成清空，无需先重启服务。
+        const rels = (state.trashItems || []).map((it) => it.rel || it.id).filter(Boolean);
+        let nPhotos = 0, nAlbums = 0;
+        for (let i = 0; i < rels.length; i += 500) {
+          const r = await apiPost('/api/admin/purge', {rels: rels.slice(i, i + 500), ids: []});
+          if (!r.ok) { toast(r.error || t('Operation failed'), 'error'); return; }
+          nPhotos += (r.purged || []).length;
+        }
+        for (const d of (state.trashDirs || [])) {
+          const r = await apiPost('/api/admin/album-purge', {rel: d.rel});
+          if (!r.ok) { toast(r.error || t('Operation failed'), 'error'); return; }
+          nAlbums += 1;
+        }
+        obj = {ok: true, purged_photos: nPhotos, purged_albums: nAlbums};
+      }
+      if (!obj.ok) { toast(obj.error || t('Operation failed'), 'error'); return; }
+      clearSelection();
+      await loadTrash();
+      await refreshDeleted();
+      await refreshDiskAlbums();
+      syncAlbumStats();
+      state.dirTree = null; state.regions = null; state.favSnapshot = null;
+      render();
+      toast(t('Trash emptied: {0} photos, {1} albums', obj.purged_photos, obj.purged_albums));
+    } catch (e) { toast(t('Request failed: ') + e, 'error'); }
+  }
+
+  function renderTrashDirs() {
+    const dirs = state.trashDirs || [];
+    $('#trashDirPanel').classList.toggle('hidden', !dirs.length);
+    $('#trashDirTotal').textContent = t('{0} albums', dirs.length);
+    const grid = $('#trashDirGrid');
+    grid.innerHTML = '';
+    for (const d of dirs) {
+      const card = document.createElement('div');
+      card.className = 'album-card trash-dir-card';
+      card.innerHTML = (d.thumb
+        ? `<img class="cover" loading="lazy" src="${d.thumb}" alt="">`
+        : `<div class="cover empty-cover"><svg><use href="#i-albums"/></svg></div>`)
+        + `<div class="info"><h3>${escapeHtml(d.name)}</h3>`
+        + `<span>${t('{0} photos', d.count || 0)} · ${escapeHtml(d.day || '')}</span>`
+        + `<div class="trash-dir-actions">`
+        + `<button type="button" class="td-restore">${t('Restore')}</button>`
+        + `<button type="button" class="td-purge">${t('Delete permanently')}</button>`
+        + `</div></div>`;
+      card.querySelector('.td-restore').addEventListener('click', () => doRestoreTrashDir(d));
+      card.querySelector('.td-purge').addEventListener('click', () => doPurgeTrashDir(d));
+      grid.appendChild(card);
+    }
+  }
+
+  // 底部轻提示：替代原生 alert，成功/失败共用，可手动关闭，自动消失。
+  function toast(message, kind = 'success') {
+    const host = $('#toastHost');
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind === 'error' ? ' error' : '');
+    el.innerHTML = '<span class="toast-ico"><svg><use href="#' + (kind === 'error' ? 'i-info' : 'i-check') + '"/></svg></span>'
+      + '<span class="toast-msg"></span>'
+      + '<button type="button" class="toast-close" aria-label="' + t('Close') + '"><svg><use href="#i-close"/></svg></button>';
+    el.querySelector('.toast-msg').textContent = message;
+    host.appendChild(el);
+    let timer = setTimeout(dismiss, kind === 'error' ? 6000 : 3500);
+    function dismiss() {
+      clearTimeout(timer);
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 200);
+    }
+    el.querySelector('.toast-close').addEventListener('click', dismiss);
+    return el;
+  }
+
+  // 统一的确认弹框：替代原生 confirm，删除/恢复共用，主题与双语跟着站点走。
+  function askConfirm({title, message = '', okText, icon = '#i-trash', danger = true}) {
+    const modal = $('#confirmModal');
+    $('#confirmTitle').textContent = title;
+    $('#confirmMsg').textContent = message;
+    const ok = $('#confirmOk');
+    ok.textContent = okText || t('Confirm');
+    ok.classList.toggle('danger', danger);
+    ok.classList.toggle('primary', !danger);
+    $('#confirmIconUse').setAttribute('href', icon);
+    $('#confirmIcon').classList.toggle('danger', danger);
+    modal.classList.remove('hidden');
+    return new Promise((resolve) => {
+      const backdrop = modal.querySelector('.modal-backdrop');
+      const cancel = $('#confirmCancel');
+      const close = (val) => {
+        modal.classList.add('hidden');
+        cancel.removeEventListener('click', onCancel);
+        ok.removeEventListener('click', onOk);
+        backdrop.removeEventListener('click', onCancel);
+        document.removeEventListener('keydown', onKey);
+        resolve(val);
+      };
+      const onCancel = () => close(false);
+      const onOk = () => close(true);
+      const onKey = (e) => { if (e.key === 'Escape') close(false); };
+      cancel.addEventListener('click', onCancel);
+      ok.addEventListener('click', onOk);
+      backdrop.addEventListener('click', onCancel);
+      document.addEventListener('keydown', onKey);
+      ok.focus();
+    });
   }
 
   async function doRecycle() {
-    const ids = [...state.selected].filter((id) => !state.deleted.has(state.byId?.get(id)?.src));
+    const ids = [...state.selected].filter((id) => !isHiddenRel(state.byId?.get(id)?.src));
     if (!ids.length) return;
-    if (!confirm(t("Move {0} selected photos to trash? Originals and thumbnails move together into .albumdata/recyclebin under the album folder; metadata is kept.", ids.length))) return;
+    if (!await askConfirm({
+      title: t("Move {0} photos to trash?", ids.length),
+      message: t("Originals and thumbnails move together into .albumdata/recyclebin under the album folder; metadata is kept."),
+      okText: t("Move to trash"),
+    })) return;
     try {
       // rel 是稳定主键：删除按 rel 传，重建相册后也不会错位。
       const rels = ids.map((id) => state.byId?.get(id)?.src).filter(Boolean);
       const obj = await apiPost('/api/admin/recycle', {rels, ids});
-      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      if (!obj.ok) { toast(obj.error || t("Operation failed"), 'error'); return; }
       for (const rel of obj.moved || []) state.deleted.add(rel.replace(/\\/g, '/'));
-      state.dirTree = null;   // 数量与封面按当前未删除集合重建
+      state.dirTree = null; state.regions = null;   // 数量与封面按当前未删除集合重建
       clearSelection();
       render();
-      alert(t("Moved {0} photos to trash{1}.", obj.moved.length, obj.missing.length ? `, ${obj.missing.length} failed` : ''));
-    } catch (e) { alert(t("Request failed: ") + e); }
+      toast(t("Moved {0} photos to trash{1}.", obj.moved.length, obj.missing.length ? `, ${obj.missing.length} failed` : ''));
+    } catch (e) { toast(t("Request failed: ") + e, 'error'); }
   }
 
   async function doRestore() {
     const ids = [...state.selected];
     if (!ids.length) return;
-    if (!confirm(t("Restore {0} selected photos?", ids.length))) return;
+    if (!await askConfirm({
+      title: t("Restore {0} photos?", ids.length),
+      message: t("Restored photos return to their original folders; metadata is kept."),
+      okText: t("Restore"),
+      icon: '#i-restore', danger: false,
+    })) return;
     try {
       // 垃圾站虚拟 item 的 id 就是 rel，恢复按 rel 传，重建后依然对得上。
       const obj = await apiPost('/api/admin/restore', {rels: ids, ids: []});
-      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      if (!obj.ok) { toast(obj.error || t("Operation failed"), 'error'); return; }
       for (const rel of obj.restored || []) state.deleted.delete(rel.replace(/\\/g, '/'));
-      state.dirTree = null;   // 恢复后目录数量/封面要重新计入
+      state.dirTree = null; state.regions = null;   // 恢复后目录数量/封面要重新计入
       clearSelection();
       await loadTrash();
       render();
-      alert(t("Restored {0} photos.", obj.restored.length));
-    } catch (e) { alert(t("Request failed: ") + e); }
+      toast(t("Restored {0} photos.", obj.restored.length));
+    } catch (e) { toast(t("Request failed: ") + e, 'error'); }
+  }
+
+  async function doPurge() {
+    const ids = [...state.selected];
+    if (!ids.length) return;
+    if (!await askConfirm({
+      title: t("Permanently delete {0} photos?", ids.length),
+      message: t("Originals and thumbnails will be permanently removed from the trash. This cannot be undone."),
+      okText: t("Delete permanently"),
+      icon: '#i-forever', danger: true,
+    })) return;
+    try {
+      const obj = await apiPost('/api/admin/purge', {rels: ids, ids: []});
+      if (!obj.ok) { toast(obj.error || t("Operation failed"), 'error'); return; }
+      // 不清 state.deleted：旧索引里仍有这些 rel，保留墓碑避免照片墙出现坏图。
+      clearSelection();
+      await loadTrash();
+      render();
+      toast(t("Permanently deleted {0} photos.", obj.purged.length));
+    } catch (e) { toast(t("Request failed: ") + e, 'error'); }
   }
 
   async function doDownload() {
     const ids = [...state.selected];
     if (!ids.length) return;
     const btn = $('#selDownload');
+    const label = btn.querySelector('span');
     btn.disabled = true;
-    btn.textContent = t("Packaging...");
+    label.textContent = t("Packaging...");
     try {
       const res = await fetch('/api/admin/download', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -599,8 +1039,8 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-    } catch (e) { alert(t("Download failed: ") + e); }
-    finally { btn.disabled = false; btn.textContent = t("Download as ZIP"); }
+    } catch (e) { toast(t("Download failed: ") + e, 'error'); }
+    finally { btn.disabled = false; label.textContent = t("Download as ZIP"); }
   }
 
   async function loadTrash() {
@@ -608,8 +1048,13 @@
     // 完全不依赖 layout 的 id——重建相册后依然能显示被删照片。
     try {
       const res = await fetch('/api/admin/trash-list', {cache: 'no-store', credentials: 'same-origin'});
-      if (res.status === 401) { state.trashItems = []; return; }
-      const obj = res.ok ? await res.json() : {items: []};
+      if (res.status === 401) { state.trashItems = []; state.trashDirs = []; state.deletedDirs = new Set(); return; }
+      const obj = res.ok ? await res.json() : {items: [], dirs: []};
+      state.trashDirs = obj.dirs || [];
+      state.deletedDirs = new Set(state.trashDirs
+        .map((d) => String(d.rel || '').replace(/\\/g, '/').replace(/\/+$/, ''))
+        .filter(Boolean)
+        .map((rel) => rel + '/'));
       const rels = new Set();
       const virtual = (obj.items || []).map((d) => {
         const rel = String(d.rel || '').replace(/\\/g, '/');
@@ -633,18 +1078,33 @@
       if (!state.byId) state.byId = new Map();
       for (const it of virtual) state.byId.set(it.id, it);
       state.trashItems = virtual;
-      state.deleted = rels;
+      // 保留 purged 墓碑，别用当前回收站清单覆盖，否则旧索引里的照片会变坏图。
+      state.deleted = new Set([...(state.deleted || []), ...rels]);
     } catch (_) { state.trashItems = []; }
   }
 
   // ---------- 过滤 & 分组 ----------
+  // 磁盘新建的相册用负 id 并入 state.albums，不能用数组下标取；统一按 id 查找。
+  function currentAlbum() {
+    return state.albumFilter ? (state.albums || []).find((a) => a.id === state.albumFilter) || null : null;
+  }
+
+  // 单张照片或整个相册目录进回收站/被彻底删除后，都要从正常视图隐藏。
+  function isHiddenRel(rel) {
+    if (!rel) return false;
+    if (state.deleted.has(rel)) return true;
+    for (const p of state.deletedDirs) if (rel.startsWith(p)) return true;
+    for (const p of state.purgedDirs) if (rel.startsWith(p)) return true;
+    return false;
+  }
+
   function filtered() {
     // 回收站视图用独立数据源（虚拟 item，按 rel），不再从 layout 按 id 过滤——
     // 被删照片重建后已从 layout 消失，只能由服务端扫描 recyclebin 提供。
     if (state.view === 'trash') return state.trashItems || [];
     // 标签视图用当前标签的 rel 映射回的 item（稳定主键，重建后依然对得上）。
     if (state.view === 'tags') {
-      const list = tagItems().filter((it) => !state.deleted.has(it.src));
+      const list = tagItems().filter((it) => !isHiddenRel(it.src));
       const q = state.query.trim().toLowerCase();
       if (!q) return list;
       return list.filter((it) =>
@@ -654,11 +1114,19 @@
     // 视频视图用生成器产出的视频列表（真视频、非动态图），其余视图用全部照片。
     let list = state.view === 'videos' ? state.videos : state.items;
     // 正常视图隐藏 rel 在回收站里的照片（rel 稳定，重建后依然对得上）。
-    list = list.filter((it) => !state.deleted.has(it.src));
+    list = list.filter((it) => !isHiddenRel(it.src));
     if (state.view === 'albums') {
-      list = list.filter((it) => it.albumId === state.albumFilter);
+      // 归属按 rel 的 albums/<name>/ 前缀判定（与生成端一致），这样刚移入/移出的照片
+      // 在重建索引前也能立即出现在正确相册里。
+      const a = currentAlbum();
+      const prefix = a && a.name ? `${state.albumRoot}/${a.name}/` : '';
+      list = prefix ? list.filter((it) => it.src.startsWith(prefix)) : [];
     } else if (state.view === 'favorites') {
-      list = list.filter((it) => state.favSet.has(it.src));
+      const favs = state.favSnapshot || state.favSet;
+      list = list.filter((it) => favs.has(it.src));
+    } else if (state.view === 'regions') {
+      if (!state.regionFilter) return [];
+      list = list.filter((it) => regionInfo(it).key === state.regionFilter);
     }
     const q = state.query.trim().toLowerCase();
     if (q) {
@@ -676,7 +1144,7 @@
       if (b[0] === '未知日期') return -1;
       return a[0] < b[0] ? 1 : -1;
     };
-    if (state.view === 'albums') return [{ label: state.albums[state.albumFilter]?.name || t("Albums"), items: list }];
+    if (state.view === 'albums') return [{ label: currentAlbum()?.name || t("Albums"), items: list }];
     // 视频墙按月分组：视频稀疏，按天会出现几百个只有 1 个视频的组，按月更紧凑。
     if (state.view === 'videos') {
       const vmap = new Map();
@@ -942,6 +1410,62 @@
     return it.place || '';
   }
 
+  // 地区 = 城市（没有城市时退到原始地名），副标题是「省/州 · 国家」；均取当前界面语言的 geo 数据。
+  // 用国家码+省+市做 key，避免不同国家的同名城市合并，切换语言时 key 也保持稳定。
+  function regionInfo(it) {
+    const geo = it.placeGeo || {};
+    const zh = window.I18N && I18N.lang === 'zh';
+    const city = (zh ? geo.zh : geo.en) || it.place || '';
+    const province = (zh ? geo.province_zh : geo.province_en) || '';
+    const country = (zh ? geo.country_zh : geo.country_en) || manualCountry(it.place) || '';
+    const name = city || t('Unknown region');
+    const key = [geo.country || country, province, city].filter(Boolean).join('|') || '__unknown__';
+    const sub = [province, country].filter(Boolean).join(zh ? ' · ' : ', ');
+    return { key, name, sub };
+  }
+
+  function buildRegions() {
+    const map = new Map();
+    for (const it of state.items) {
+      if (isHiddenRel(it.src)) continue;
+      const info = regionInfo(it);
+      let r = map.get(info.key);
+      if (!r) { r = { ...info, count: 0, coverId: null }; map.set(info.key, r); }
+      r.count++;
+      if (r.coverId == null) r.coverId = it.id;   // items 按时间倒序，封面取最新一张
+    }
+    state.regions = [...map.values()].sort((a, b) => {
+      const ua = a.key === '__unknown__';
+      const ub = b.key === '__unknown__';
+      if (ua !== ub) return ua ? 1 : -1;   // 未标记地区沉到最后
+      return b.count - a.count || a.name.localeCompare(b.name);
+    });
+  }
+
+  function regionCard(r) {
+    return `<button type="button" class="region-card" data-region="${escapeHtml(r.key)}">` +
+      `<img class="cover" loading="lazy" src="${thumbURL(r.coverId)}" alt="">` +
+      `<span class="cnt">${r.count.toLocaleString()}</span>` +
+      `<span class="meta"><span class="nm">${escapeHtml(r.name)}</span>` +
+      `<span class="pt"><svg class="pin"><use href="#i-pin"/></svg>${escapeHtml(r.sub)}</span></span></button>`;
+  }
+
+  function renderRegionPanel() {
+    if (!state.regions) buildRegions();
+    $('#regionTotal').textContent = t('{0} regions', state.regions.length.toLocaleString());
+    $('#regionGrid').classList.toggle('hidden', !!state.regionFilter);
+    $('#regionBack').classList.toggle('hidden', !state.regionFilter);
+    $('#regionWallHead').classList.toggle('hidden', !state.regionFilter);
+    if (state.regionFilter) {
+      const r = state.regions.find((x) => x.key === state.regionFilter);
+      $('#regionWallTitle').textContent = r ? r.name : '';
+      return;
+    }
+    $('#regionGrid').innerHTML = state.regions.length
+      ? state.regions.map(regionCard).join('')
+      : `<div class="region-empty">${t('No regions with photos yet')}</div>`;
+  }
+
   function captionBase(it) {
     if (!it.ts) return { full: '' };
     const d = new Date(it.ts * 1000);
@@ -1054,6 +1578,7 @@
     fav.className = 'fav-box' + (favOn ? ' on' : '');
     fav.title = favOn ? t("Remove favorite") : t("Favorite");
     fav.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+    fav.dataset.src = tile.it.src;
     fav.addEventListener('click', (e) => { e.stopPropagation(); toggleTileFav(tile.it.src, fav); });
     el.appendChild(fav);
     // 悬停预览：真视频播原视频；动态图播配套 mp4。已压缩视频直接用，不转码。
@@ -2128,6 +2653,7 @@
   }
 
   function render() {
+    syncSelBar();   // 相册内/退出相册时同步「删除相册」等上下文按钮
     // 首次安装还没有索引时，正文统一显示引导面板；搜索框也先收起。
     setupPanel.classList.add('hidden');
     // 地图浮层是 fixed + z-index:15，离开地图视图（含切到工具）必须先隐藏，
@@ -2137,6 +2663,9 @@
       $('#tagPanel').classList.add('hidden');
       $('#tagToTop').classList.add('hidden');
     }
+    if (state.view !== 'regions') $('#regionPanel').classList.add('hidden');
+    if (state.view === 'trash') renderTrashDirs();
+    else $('#trashDirPanel').classList.add('hidden');
     if (state.view !== 'dirs') {
       $('#dirPanel').classList.add('hidden');
       $('#dirToTop').classList.add('hidden');
@@ -2233,6 +2762,33 @@
       updateTagToTop();
       return;
     }
+    if (state.view === 'regions') {
+      $('#regionPanel').classList.remove('hidden');
+      renderRegionPanel();
+      const list = filtered();
+      $('#regionWallCount').textContent = t("{0} photos", list.length.toLocaleString());
+      counter.textContent = state.regionFilter
+        ? t("{0} photos", list.length.toLocaleString())
+        : t("{0} regions", state.regions.length.toLocaleString());
+      const railOn = list.length > 0;
+      if (!list.length) {
+        stage.innerHTML = '';
+        state.current = [];
+        state.rail = null;
+        setRailVisible(false);
+        return;
+      }
+      setRailVisible(railOn);
+      document.body.classList.toggle('cap-on', state.cap);
+      state.groups = groupItems(list);
+      buildWall();
+      state.current = [];
+      for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      mountWallShells();
+      updateVirtualWall();
+      if (railOn) buildRail();
+      return;
+    }
     $('#tagPanel').classList.add('hidden');
     if (state.view === 'dirs') {
       $('#dirPanel').classList.remove('hidden');
@@ -2284,9 +2840,18 @@
     // 年份条在「时间线 / 收藏 / 视频」墙上出现，相册（封面列表和相册内）都不需要。
     const railOn = (state.view === 'timeline' || state.view === 'favorites' || state.view === 'videos') && list.length > 0;
     if (!list.length) {
-      stage.innerHTML = state.view === 'videos'
-        ? `<div class="empty">${t("No videos")}</div>`
-        : `<div class="empty">${t("No matching photos")}</div>`;
+      const emptyAlbum = state.view === 'albums' && state.albumFilter < 0
+        ? state.albums.find((a) => a.id === state.albumFilter) : null;
+      stage.innerHTML = emptyAlbum
+        ? `<div class="empty empty-album"><svg><use href="#i-albums"/></svg>` +
+          `<h3>${escapeHtml(emptyAlbum.name)}</h3>` +
+          `<p>${t("This album is empty. Select photos from other views and move them here.")}</p>` +
+          `<button type="button" id="emptyAlbumBack">${t("Back to albums")}</button></div>`
+        : state.view === 'videos'
+          ? `<div class="empty">${t("No videos")}</div>`
+          : `<div class="empty">${t("No matching photos")}</div>`;
+      const back = $('#emptyAlbumBack');
+      if (back) back.addEventListener('click', () => { state.albumFilter = 0; render(); });
       state.current = [];
       setRailVisible(false);
       document.body.classList.remove('cap-on');
@@ -2306,17 +2871,97 @@
     if (railOn) buildRail();
   }
 
+  // 磁盘上 albums/ 的目录并入相册列表：刚创建的空相册还没进 albums.json，
+  // 用负 id 标记（不与真实相册 id 冲突），点进去显示空相册引导。
+  function mergeDiskAlbums() {
+    if (!state.albums || !state.albums.length) state.albums = [{id: 0, name: '', coverId: 0, count: 0}];
+    const disk = new Set(state.diskAlbums || []);
+    // 目录被删除/移入回收站后同步从列表移除（含 albums.json 里的正 id 相册），
+    // 恢复后再由下面的 extras 以负 id 重新并入，避免出现残留卡片。
+    if (disk.size) state.albums = state.albums.filter((a, i) => i === 0 || disk.has(a.name));
+    const known = new Set(state.albums.slice(1).map((a) => a.name));
+    const extras = [...disk].filter((n) => !known.has(n));
+    if (!extras.length) return;
+    let nextId = -1;
+    const empty = extras.map((name) => ({ id: nextId--, name, coverId: 0, count: 0, empty: true }));
+    state.albums = [state.albums[0], ...empty, ...state.albums.slice(1)];
+  }
+
+  // 从其他视图把照片移入新相册后，旧 layout.bin / strings.json 里还是旧 rel；
+  // 按服务端的 moves.json 在内存里改写 src/thumb（相片原图/缩略图 URL 全部走 strings）。
+  function applyMoveMap() {
+    const moves = state.moves || {};
+    if (!Object.keys(moves).length || !state.items?.length) return;
+    for (const it of state.items) {
+      const to = moves[it.src];
+      if (!to) continue;
+      it.src = to;
+      it.thumb = to + '.thumb.webp';
+      if (state.strings.paths) state.strings.paths[it.id] = to;
+      if (state.strings.thumbs) state.strings.thumbs[it.id] = it.thumb;
+    }
+    relToId = new Map(state.items.map((it) => [it.src, it.id]));
+    for (const rel of [...state.favSet]) {
+      if (moves[rel]) { state.favSet.delete(rel); state.favSet.add(moves[rel]); }
+    }
+  }
+
+  // 相册数量与封面按当前 src 前缀现场重算：新移入的照片立即计入，
+  // 从原相册移走的照片也不会残留旧计数/坏封面（手动封面 cover.json 仍优先）。
+  function syncAlbumStats() {
+    if (!state.albums?.length || !state.items?.length) return;
+    const rootPrefix = (state.albumRoot || 'albums') + '/';
+    const byName = new Map();
+    for (const it of state.items) {
+      if (isHiddenRel(it.src) || !it.src.startsWith(rootPrefix)) continue;
+      const name = it.src.slice(rootPrefix.length).split('/')[0];
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push(it.id);
+    }
+    for (const a of state.albums.slice(1)) {
+      const ids = byName.get(a.name) || [];
+      a.count = ids.length;
+      a.coverId = ids[0] || 0;
+    }
+  }
+
+  async function refreshDiskAlbums() {
+    try {
+      const res = await fetch('/api/albums', {cache: 'no-store'});
+      if (res.ok) {
+        const obj = await res.json();
+        state.diskAlbums = obj.albums || [];
+        state.moves = obj.moves || {};
+        state.albumRoot = obj.albumRoot || 'albums';
+      }
+    } catch (_) {}
+    mergeDiskAlbums();
+  }
+
   function renderAlbumGrid() {
     counter.textContent = t("{0} albums", state.albums.length - 1);
     stage.innerHTML = '';
     const grid = document.createElement('div');
     grid.className = 'album-cover';
+    if (state.admin) {
+      const create = document.createElement('button');
+      create.type = 'button';
+      create.className = 'album-card album-create-card';
+      create.innerHTML =
+        `<span class="create-plus"><svg><use href="#i-plus"/></svg></span>` +
+        `<span>${t('Create album')}</span>`;
+      create.addEventListener('click', openAlbumModal);
+      grid.appendChild(create);
+    }
     for (const a of state.albums.slice(1)) {
       const card = document.createElement('div');
       card.className = 'album-card';
       const cover = coverURL(a.name, a.coverId);
+      const coverHtml = cover
+        ? `<img class="cover" loading="lazy" src="${cover}" alt="">`
+        : `<div class="cover empty-cover"><svg><use href="#i-image"/></svg><span>${t('Empty album')}</span></div>`;
       card.innerHTML =
-        `<img class="cover" loading="lazy" src="${cover}" alt="">` +
+        coverHtml +
         `<div class="info"><h3>${escapeHtml(a.name)}</h3><span>${t("{0} photos", a.count)}</span></div>`;
       card.addEventListener('click', () => {
         state.albumFilter = a.id;
@@ -2334,7 +2979,7 @@
   function buildDirTree() {
     const root = { name: '', path: '', dirs: new Map(), items: [], count: 0, coverId: null };
     for (const it of state.items) {
-      if (state.deleted.has(it.src)) continue;
+      if (isHiddenRel(it.src)) continue;
       const parts = it.src.replace(/\\/g, '/').split('/');
       parts.pop(); // 末段是文件名
       let node = root;
@@ -2382,7 +3027,7 @@
   function dirItems() {
     const node = dirNode(state.dirPath);
     if (!node) return [];
-    let list = node.items.filter((it) => !state.deleted.has(it.src));
+    let list = node.items.filter((it) => !isHiddenRel(it.src));
     const q = state.query.trim().toLowerCase();
     if (q) {
       list = list.filter((it) =>
@@ -2583,7 +3228,8 @@
     if (!state.tagRels || !relToId) return [];
     const out = [];
     for (const rel of state.tagRels) {
-      const id = relToId.get(rel);
+      // AI 标签清单存的是分类时的旧 rel；移入新相册后靠 moves 映射回同一张照片。
+      const id = relToId.get(rel) ?? relToId.get(state.moves?.[rel]);
       if (id === undefined) continue;
       const it = state.byId.get(id);
       if (it) out.push(it);
@@ -2829,7 +3475,7 @@
     // 有 GPS 标志但坐标损坏（NaN/越界）的记录必须排除：否则 cellKey 会得到 "NaN,NaN"，
     // positionCells 里 mapBase.project([NaN,NaN]) 抛错会中断整条 move/zoom 渲染链，
     // 表现为地图不刷新、滚轮和拖动失效（加号因先同步了 label 而看似“生效”）。
-    const points = state.items.filter((it) => it.hasGps && !state.deleted.has(it.src)
+    const points = state.items.filter((it) => it.hasGps && !isHiddenRel(it.src)
       && Number.isFinite(it.lat) && Number.isFinite(it.lon)
       && it.lat >= -90 && it.lat <= 90 && it.lon >= -180 && it.lon <= 180);
     const cells = new Map();
@@ -2882,7 +3528,7 @@
     $('#zoomTools').classList.add('hidden');
     stage.classList.add('hidden');
     mapWrap.classList.remove('hidden');
-    const visible = state.items.filter((it) => !state.deleted.has(it.src)).length;
+    const visible = state.items.filter((it) => !isHiddenRel(it.src)).length;
     counter.textContent = t("{0} photos", visible.toLocaleString());
     initMapBase();
     if (!mapBase) return;
@@ -3203,28 +3849,32 @@
   // 灯箱垃圾桶：回收站接口需要管理模式；回收站视图里的照片已经在回收站，不再显示删除。
   function syncLbTrash() {
     const it = currentItem();
-    const show = state.admin && state.view !== 'trash' && !!it && !state.deleted.has(it.src);
+    const show = state.admin && state.view !== 'trash' && !!it && !isHiddenRel(it.src);
     $('#lbTrash').classList.toggle('hidden', !show);
   }
   async function recycleCurrent() {
     if (!state.admin) return;
     const it = currentItem();
-    if (!it || state.deleted.has(it.src)) return;
-    if (!confirm(t("Move this photo to trash? Original and thumbnail move together into .albumdata/recyclebin under the album folder; metadata is kept."))) return;
+    if (!it || isHiddenRel(it.src)) return;
+    if (!await askConfirm({
+      title: t("Move this photo to trash?"),
+      message: t("Original and thumbnail move together into .albumdata/recyclebin under the album folder; metadata is kept."),
+      okText: t("Move to trash"),
+    })) return;
     try {
       const obj = await apiPost('/api/admin/recycle', {rels: [it.src], ids: [it.id]});
-      if (!obj.ok) { alert(obj.error || t("Operation failed")); return; }
+      if (!obj.ok) { toast(obj.error || t("Operation failed"), 'error'); return; }
       const moved = (obj.moved || []).map((r) => String(r).replace(/\\/g, '/'));
-      if (!moved.length) { alert(t("Operation failed")); return; }
+      if (!moved.length) { toast(t("Operation failed"), 'error'); return; }
       moved.forEach((r) => state.deleted.add(r));
-      state.dirTree = null;
+      state.dirTree = null; state.regions = null;
       const idx = state.current.indexOf(it.id);
       if (idx >= 0) state.current.splice(idx, 1);
       if (!state.current.length) { closeLB(); }
       else { if (lbIndex >= state.current.length) lbIndex = 0; showCurrent(); }
       render();
-      alert(t("Moved {0} photos to trash{1}.", moved.length, (obj.missing || []).length ? `, ${obj.missing.length} failed` : ''));
-    } catch (e) { alert(t("Request failed: ") + e); }
+      toast(t("Moved {0} photos to trash{1}.", moved.length, (obj.missing || []).length ? `, ${obj.missing.length} failed` : ''));
+    } catch (e) { toast(t("Request failed: ") + e, 'error'); }
   }
   function closeLB() {
     lightbox.classList.add('hidden');
@@ -3283,6 +3933,8 @@
     setServerFav(src, on);
     btn.classList.toggle('on', on);
     btn.title = on ? t("Remove favorite") : t("Favorite");
+    // 收藏夹里列表已定格：取消收藏只熄灭爱心，照片留在当前页，下次进入才移除。
+    if (state.view === 'favorites' && state.favSnapshot) return;
     if (state.view === 'favorites') render();
   }
 
@@ -3295,6 +3947,17 @@
     localStorage.setItem('pa_fav', JSON.stringify([...state.favSet]));
     setServerFav(it.src, state.favSet.has(it.src));
     syncLbFav(it.src);
+    syncTileFavButtons(it.src);
+  }
+
+  // 灯箱里改收藏时，同步当前墙上对应照片的爱心（收藏夹快照列表不重排）。
+  function syncTileFavButtons(src) {
+    document.querySelectorAll('.fav-box[data-src]').forEach((btn) => {
+      if (btn.dataset.src !== src) return;
+      const on = state.favSet.has(src);
+      btn.classList.toggle('on', on);
+      btn.title = on ? t("Remove favorite") : t("Favorite");
+    });
   }
 
   // 灯箱收藏按钮：同步爱心实心/空心，与照片墙一致。
@@ -3375,7 +4038,14 @@
   $('#tabs').addEventListener('click', async (e) => {
     const btn = e.target.closest('.tab');
     if (!btn) return;
-    if (btn.dataset.view === 'trash' && !state.admin) return;
+    if (btn.dataset.view === 'trash' && !state.admin) {
+      // 未登录点回收站：直接弹管理登录，登录后自动进入回收站。
+      importTool.pending = true;
+      importTool.pendingTask = null;
+      importTool.pendingView = 'trash';
+      showAdminModal();
+      return;
+    }
     if (btn.classList.contains('disabled')) return;
     if (btn.dataset.view === 'import' && importTool.cap?.adminEnabled && !state.admin) {
       importTool.pending = true;
@@ -3386,7 +4056,11 @@
     }
     document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
     btn.classList.add('active');
-    state.view = btn.dataset.view;
+    const nextView = btn.dataset.view;
+    if (nextView === 'favorites') state.favSnapshot = new Set(state.favSet);
+    else if (state.view === 'favorites') state.favSnapshot = null;
+    if (nextView === 'regions') { state.regionFilter = null; state.regions = null; }
+    state.view = nextView;
     state.albumFilter = 0;
     // 每次从侧栏进入目录视图都回到根目录；视图内切换靠面包屑/卡片，不重置。
     if (state.view === 'dirs') { state.dirPath = ''; state.query = ''; $('#search').value = ''; }
@@ -3413,6 +4087,21 @@
     if (card) selectTag(card.dataset.tag);
   });
   $('#tagToTop').addEventListener('click', () => window.scrollTo(0, 0));
+
+  $('#regionGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('.region-card');
+    if (!card) return;
+    state.regionFilter = card.dataset.region;
+    state.query = '';
+    $('#search').value = '';
+    window.scrollTo(0, 0);
+    render();
+  });
+  $('#regionBack').addEventListener('click', () => {
+    state.regionFilter = null;
+    window.scrollTo(0, 0);
+    render();
+  });
 
   // 目录页事件：面包屑与卡片都用 data-path 导航；回到目录按钮秒回顶部。
   $('#dirCrumb').addEventListener('click', (e) => {
@@ -3443,8 +4132,27 @@
   $('#selExit').addEventListener('click', doLogout);
   $('#selDownload').addEventListener('click', doDownload);
   $('#selCover').addEventListener('click', doSetCover);
+  $('#albumMoreBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleAlbumMore(); });
+  $('#albumBackBtn').addEventListener('click', () => {
+    closeAlbumMore();
+    state.view = 'albums';
+    state.albumFilter = 0;
+    clearSelection();
+    render();
+  });
+  $('#delAlbumBtn').addEventListener('click', () => { closeAlbumMore(); doDeleteAlbum(); });
+  $('#emptyTrashBtn').addEventListener('click', () => { closeAlbumMore(); doEmptyTrash(); });
+  document.addEventListener('click', (e) => {
+    if (!$('#albumMoreWrap').contains(e.target)) closeAlbumMore();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAlbumMore(); });
+  $('#selAlbum').addEventListener('click', () => {
+    const rels = [...state.selected].map((id) => state.byId?.get(id)?.src).filter(Boolean);
+    if (rels.length) openAlbumPickModal(rels);
+  });
   $('#selRecycle').addEventListener('click', doRecycle);
   $('#selRestore').addEventListener('click', doRestore);
+  $('#selPurge').addEventListener('click', doPurge);
   $('#search').addEventListener('input', (e) => {
     state.query = e.target.value;
     render();

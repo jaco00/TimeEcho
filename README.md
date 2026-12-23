@@ -8,7 +8,8 @@
 
 > 功能界面一览：照片墙浏览、照片详情、批量压缩转码与相册导入。照片墙素材来自 Unsplash，其余为 TimeEcho 界面演示截图。
 
-> **在线预览 · Live Demo**：<https://jaco00.github.io/TimeEchoDemo/> — 纯静态效果展示（示例照片，无后端，收藏 / 管理 / 工具等写操作不可用。
+> **Live Demo**: [Open TimeEcho Demo](https://jaco00.github.io/TimeEchoDemo/) — a static UI showcase with sample photos and no backend (favorites, admin mode, and web tools are unavailable).  
+> **在线预览**：[打开静态效果展示](https://jaco00.github.io/TimeEchoDemo/) — 纯静态效果展示（示例照片，无后端，收藏 / 管理 / 工具等写操作不可用）。
 
 TimeEcho is a lightweight, offline-first personal photo management and browsing system. It provides a photo browsing experience inspired by PhotoPrism and Immich, while keeping the architecture simple, static, and easy to deploy.
 
@@ -307,7 +308,7 @@ Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自�
 
 发布包已接入 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 Actions → Build Release）即自动下载并校验 `ffmpeg.exe` / `ffprobe.exe`（不入库），打包 `TimeEcho-windows-x64.zip` 与 `TimeEcho-linux.tar.gz` 并创建 GitHub Release，无需在本地打包上传。本地仍可运行 `python build_release.py` 生成完全相同的两个包。
 
-独立静态演示已发布到 [jaco00/TimeEchoDemo](https://github.com/jaco00/TimeEchoDemo)，在线预览：[https://jaco00.github.io/TimeEchoDemo/](https://jaco00.github.io/TimeEchoDemo/)（GitHub Pages）。演示目录放在本仓库外（避免演示照片进主仓库），本地工作目录为 `E:/demo/`。它直接复用本项目的原版前端（`index.html` / `app.js` / `style.css` / `i18n`），只通过 `static-bridge.js` 把 `/data`、`/thumb`、`/photos`、`/maps` 指到本地静态文件、`/api/*` 返回静态空数据，并在界面上标注「静态效果展示」、隐藏无真实数据的磁盘占用条、默认中文界面；`refresh.py` 从同级 `photo/` 生成 `data/layout.bin`、静态 JSON 与缩略图（并内联一份 `data-inline.js` 供双击 `file://` 打开），同时从 `map.pmtiles` 导出 z1–z5 的 `maps/{z}/{x}/{y}.jpg` 静态底图瓦片，无需 HTTP Range。也可双击 `index.html` 本地预览（双击时地图底图受浏览器 file:// 限制，需通过 HTTP 或 GitHub Pages 查看）；换图片目录用 `python refresh.py D:/其他图片目录`。
+独立静态演示已通过 [GitHub Pages](https://jaco00.github.io/TimeEchoDemo/) 上线（预览入口见文首）。演示目录放在本仓库外（避免演示照片进主仓库），本地工作目录为 `E:/demo/`。它直接复用本项目的原版前端（`index.html` / `app.js` / `style.css` / `i18n`），只通过 `static-bridge.js` 把 `/data`、`/thumb`、`/photos`、`/maps` 指到本地静态文件、`/api/*` 返回静态空数据，并在界面上标注「静态效果展示」、隐藏无真实数据的磁盘占用条、默认中文界面；`refresh.py` 从同级 `photo/` 生成 `data/layout.bin`、静态 JSON 与缩略图（并内联一份 `data-inline.js` 供双击 `file://` 打开），同时从 `map.pmtiles` 导出 z1–z5 的 `maps/{z}/{x}/{y}.jpg` 静态底图瓦片，无需 HTTP Range。也可双击 `index.html` 本地预览（双击时地图底图受浏览器 file:// 限制，需通过 HTTP 或 GitHub Pages 查看）；换图片目录用 `python refresh.py D:/其他图片目录`。
 
 ## License
 

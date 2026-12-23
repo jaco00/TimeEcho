@@ -138,7 +138,7 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 | `README.md` | 快速入口：功能、启动、常用命令、管理模式、部署链接、FAQ 摘要。保持简短 | 面向所有访客（GitHub 首页渲染它） |
 | `ARCHITECTURE.md` | **架构与实现的唯一真相**：数据流图、目录结构、`layout.bin` 字段契约、生成流程、GPS、管理模式实现、配置参考 | 改代码时同步这里 |
 | `AGENTS.md`（本文件） | AI 开发约定、工作流、规则、优先级 | 规则变更时更新 |
-| `deploy/openwrt/README.md` | OpenWrt 部署细节（UCI 配置、安装、改配置、排查） | 部署相关 |
+| `deploy/linux/README.md` | 跨平台部署细节（自动识别系统、`/opt/timeecho`、procd/systemd/OpenRC、UCI/环境配置、排查） | 部署相关 |
 
 **唯一真相原则**：架构、数据格式、实现细节只在 `ARCHITECTURE.md` 写一份。README 只放链接和使用摘要，本文件 §4 只放速记并指向架构文档。不要在多处复制同一张字段表——过去就出现过 README 写 "schema v2" 而代码是 v3 的不一致。改二进制字段时同步：`gen_album.py`、`site/app.js`、`schema.json`、`ARCHITECTURE.md` §2。
 
@@ -146,7 +146,7 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 
 ## 11. 发布到 GitHub 前必做
 
-当前 `config.json`、`serve_state.json` 含本机路径（`D:\linux\05.photo` 等），`serve.log`、`gen_fix.log`、`admin.json`（若在仓库内）含本地信息或密码哈希。`bin/` 下的可执行文件不入库；`bin/vmaf.json` 是文本配置例外入库。给终端用户分发时，用 `python build_release.py` 生成自带 `bin/` 工具的 Windows zip 包（解压即用，无需下载）；该脚本会排除 `config.json`、`serve_state.json`、`admin.json`、`.cache/`、`.albumdata/`、`models/`、`site/maps.bak/` 等隐私/可重建数据。
+当前 `config.json`、`serve_state.json` 含本机路径（`D:\linux\05.photo` 等），`serve.log`、`gen_fix.log`、`admin.json`（若在仓库内）含本地信息或密码哈希。`bin/` 下的可执行文件不入库；`bin/vmaf.json` 是文本配置例外入库。给终端用户分发时，用 `python build_release.py` 默认同时生成 Windows zip（自带 `bin/` 工具，解压即用）与 Linux tar.gz（`TimeEcho-linux.tar.gz`，白名单只含 `serve.py`、`config.example.json`、`tags.json`、`site/`、`deploy/linux/`、文档/LICENSE；不含 exe/DLL/模型/GeoNames/生成期脚本，tar 内 shell 脚本保留 755 权限与 LF 换行）。该脚本会排除 `config.json`、`serve_state.json`、`admin.json`、`.cache/`、`.albumdata/`、`models/`、`site/maps.bak/` 等隐私/可重建数据，并校验包内无隐私文件与危险权限。
 
 发布前需要：
 

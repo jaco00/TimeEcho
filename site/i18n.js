@@ -7,7 +7,7 @@
 (() => {
   'use strict';
   const KEY = 'pa_lang';
-  const ZH_URL = 'i18n/zh.json?v=20261223d';
+  const ZH_URL = 'i18n/zh.json?v=20261223e';
   let lang = 'en';
   let dict = Object.create(null);   // en msgid -> zh msgstr
   let rev = Object.create(null);    // zh msgstr -> en msgid（兼容尚未改完的中文源串）

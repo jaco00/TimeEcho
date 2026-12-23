@@ -62,7 +62,7 @@
 │   └── location_rules.json
 ├── bin\                          ffmpeg.exe / ffprobe.exe（本地工具，不入库）
 ├── site\                         前端静态站点，唯一前端真相，直接改它
-└── deploy\openwrt\               OpenWrt 部署（install.sh / photoalbum / uci-photoalbum / README.md）
+└── deploy\linux\                 跨平台一键部署（install.sh / run.sh / timeecho / timeecho.service / timeecho.openrc / uci-timeecho / README.md）
 
 <相册目录>\                        源数据目录，所有派生/持久数据都写在它下面
 ├── <年>\ …                       原图（只读）

@@ -272,7 +272,7 @@ python3 serve.py --source /path/to/05.photo   # 首次告诉它相册目录（�
 python3 serve.py                              # 之后直接启动，默认端口 50002
 ```
 
-OpenWrt 路由器有一键安装脚本和 procd 自启服务，详见 [deploy/openwrt/README.md](deploy/openwrt/README.md)。
+OpenWrt / Debian·Ubuntu / Alpine / Fedora·Arch 都有一键安装脚本（统一装到 `/opt/timeecho`，自动配置 procd / systemd / OpenRC），详见 [deploy/linux/README.md](deploy/linux/README.md)。
 
 ---
 
@@ -300,7 +300,7 @@ Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自�
 
 ## 发布到 GitHub 前
 
-仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不入库。给终端用户分发时，用 `python build_release.py` 生成自带工具的 Windows zip 包（源码 + `bin/` 工具 + `site/map.pmtiles`），用户解压即用、无需下载。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
+仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不入库。给终端用户分发时，用 `python build_release.py` 同时生成两个包：`TimeEcho-windows-x64.zip`（Windows 生成端，自带 `bin/` 工具 + `site/map.pmtiles`，解压即用）与 `TimeEcho-linux.tar.gz`（Linux/路由器展示端，仅 `serve.py` + `config.example.json` + `tags.json` + `site/` + `deploy/linux/`，不含 exe/DLL/模型/GeoNames，约 34 MB）。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
 
 ## License
 

@@ -80,22 +80,32 @@ pacman -S --noconfirm python3
 
 ## 三、一键安装
 
-在解压出的 TimeEcho 目录里可直接执行（脚本会自动向上找到 `serve.py` / `config.json` / `site/`），也可以把 `deploy/openwrt/` 整个目录拷到设备上执行：
+Windows 上执行 `python build_release.py` 会同时生成 `TimeEcho-linux.tar.gz`（约 34 MB，只含 `serve.py`、`config.example.json`、`tags.json`、`site/`、`deploy/linux/` 和文档，不含 exe/DLL/模型/GeoNames，shell 脚本保留可执行权限与 LF 换行）。把该包传到设备解压后进入 `TimeEcho/`：
+
+```sh
+tar -xzf TimeEcho-linux.tar.gz
+cd TimeEcho
+sh deploy/linux/install.sh /mnt/sda1/05.photo
+```
+
+在解压出的 TimeEcho 目录里可直接执行（脚本会自动向上找到 `serve.py` / `config.json` / `site/`），也可以把 `deploy/linux/` 整个目录拷到设备上执行：
 
 ```sh
 # 方式 A：交互式，按提示输入相册目录
-sh deploy/openwrt/install.sh
+sh deploy/linux/install.sh
 
 # 方式 B：命令行直接给相册目录
-sh deploy/openwrt/install.sh /mnt/sda1/05.photo
+sh deploy/linux/install.sh /mnt/sda1/05.photo
 
 # 可选：指定端口 / python / 程序目录（默认 /opt/timeecho）
-PORT=50003 PYTHON=/usr/bin/python3 sh deploy/openwrt/install.sh /mnt/sda1/05.photo
+PORT=50003 PYTHON=/usr/bin/python3 sh deploy/linux/install.sh /mnt/sda1/05.photo
 ```
 
 `install.sh` 会依次完成：识别系统与服务管理器 → 拷贝共享程序到 `/opt/timeecho` → 写 `timeecho.env` → 安装对应服务并开启自启 → 写 `serve_state.json` → 启动并打印状态。
 
 > 脚本不会覆盖目标目录里已有的 `serve.py` / `config.json`，但会同步刷新 `site/`；请确认相册目录已包含 `.albumdata/` 与 `.cache/thumbnail/`。
+>
+> **程序文件从哪来**：`install.sh` 会从自身所在目录及上级目录自动寻找 `serve.py` + `site/`（以及 `config.json` 或 `config.example.json`），找到后拷到 `/opt/timeecho`。release 包不含 `config.json`，脚本会自动把 `config.example.json` 复制为 `/opt/timeecho/config.json`。若程序放在别处，用 `SRC_DIR=/data/TimeEcho sh install.sh /mnt/sda1/05.photo` 指定来源目录。
 
 ## 四、改配置（以后换路径 / 换端口）
 

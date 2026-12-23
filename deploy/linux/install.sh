@@ -9,11 +9,11 @@
 #   Fedora/Arch      -> systemd (/etc/systemd/system/timeecho.service)
 #
 # 用法（在解压出的 TimeEcho 目录里可直接执行，install.sh 会向上找程序文件）：
-#   sh deploy/openwrt/install.sh                        # 交互式
-#   sh deploy/openwrt/install.sh /mnt/sda1/05.photo     # 指定相册目录
-#   ALBUM_DIR=/mnt/sda1/05.photo sh deploy/openwrt/install.sh
+#   sh deploy/linux/install.sh                        # 交互式
+#   sh deploy/linux/install.sh /mnt/sda1/05.photo     # 指定相册目录
+#   ALBUM_DIR=/mnt/sda1/05.photo sh deploy/linux/install.sh
 #
-# 可选环境变量：APP_DIR=/opt/timeecho PYTHON=/usr/bin/python3 PORT=50002
+# 可选环境变量：APP_DIR=/opt/timeecho PYTHON=/usr/bin/python3 PORT=50002 SRC_DIR=<程序源目录>
 
 set -e
 
@@ -22,6 +22,7 @@ APP_DIR="${APP_DIR:-/opt/timeecho}"
 ALBUM_DIR="${ALBUM_DIR:-${1:-}}"
 PYTHON="${PYTHON:-}"
 PORT="${PORT:-}"
+SRC_DIR="${SRC_DIR:-}"
 SM=""
 OS_NAME=""
 
@@ -70,9 +71,18 @@ detect_system() {
 }
 
 # ---------- 2. 定位共享程序文件 ----------
+# release 包不含 config.json（隐私配置），只带 config.example.json，因此二者任一即可。
 find_payload() {
-    for cand in "$SELF_DIR" "$SELF_DIR/../.." "$SELF_DIR/.."; do
-        if [ -f "$cand/serve.py" ] && [ -f "$cand/config.json" ] && [ -d "$cand/site" ]; then
+    if [ -n "$SRC_DIR" ]; then
+        if [ -f "$SRC_DIR/serve.py" ] && [ -d "$SRC_DIR/site" ]; then
+            (cd "$SRC_DIR" && pwd)
+            return
+        fi
+        fail "SRC_DIR=$SRC_DIR 下找不到 serve.py 或 site/"
+    fi
+    for cand in "$SELF_DIR" "$SELF_DIR/../.." "$SELF_DIR/.." "$SELF_DIR/../../.."; do
+        if [ -f "$cand/serve.py" ] && [ -d "$cand/site" ] \
+           && { [ -f "$cand/config.json" ] || [ -f "$cand/config.example.json" ]; }; then
             (cd "$cand" && pwd)
             return
         fi
@@ -102,17 +112,24 @@ fi
 PAYLOAD_SRC=$(find_payload)
 mkdir -p "$APP_DIR"
 if [ -n "$PAYLOAD_SRC" ]; then
-    for f in serve.py config.json run.sh; do
+    say "程序来源：$PAYLOAD_SRC"
+    for f in serve.py config.json config.example.json tags.json run.sh; do
         if [ -f "$PAYLOAD_SRC/$f" ] && [ ! -f "$APP_DIR/$f" ]; then
             cp "$PAYLOAD_SRC/$f" "$APP_DIR/$f"
             say "已拷贝 $f -> $APP_DIR/"
         fi
     done
+    if [ ! -f "$APP_DIR/config.json" ] && [ -f "$PAYLOAD_SRC/config.example.json" ]; then
+        cp "$PAYLOAD_SRC/config.example.json" "$APP_DIR/config.json"
+        say "已拷贝 config.example.json -> $APP_DIR/config.json"
+    fi
     if [ -d "$PAYLOAD_SRC/site" ]; then
         mkdir -p "$APP_DIR/site"
         cp -r "$PAYLOAD_SRC/site/." "$APP_DIR/site/"
         say "已拷贝 site/ -> $APP_DIR/site/"
     fi
+else
+    say "未在 $SELF_DIR 及其上级找到完整程序文件，将使用 $APP_DIR 里已有的程序"
 fi
 if [ ! -f "$APP_DIR/run.sh" ] && [ -f "$SELF_DIR/run.sh" ]; then
     cp "$SELF_DIR/run.sh" "$APP_DIR/run.sh"
@@ -141,17 +158,23 @@ write_env() {
 install_procd() {
     command -v uci >/dev/null 2>&1 || fail "找不到 uci，这不是 OpenWrt 环境？"
     [ -f "$SELF_DIR/timeecho" ] || fail "找不到 $SELF_DIR/timeecho（procd 脚本）"
-    uci -q delete timeecho.main
-    uci set timeecho.main=timeecho
-    uci set timeecho.main.app_dir="$APP_DIR"
-    uci set timeecho.main.album_dir="$ALBUM_DIR"
-    uci set timeecho.main.python="$PYTHON"
+    # libuci 要求 /etc/config/<包名> 文件已存在：首次安装时该文件不存在，
+    # 直接 uci set 会报 "uci: Entry not found" 并导致写入失败。先建空配置文件。
+    mkdir -p /etc/config
+    [ -f /etc/config/timeecho ] || : > /etc/config/timeecho
+    # 首次安装时 timeecho.main 还不存在，uci -q delete 会返回非 0，
+    # 不能让它触发 set -e 静默中止。
+    uci -q delete timeecho.main || true
+    uci set timeecho.main=timeecho || fail "写入 UCI 配置失败"
+    uci set timeecho.main.app_dir="$APP_DIR" || fail "写入 UCI 配置失败"
+    uci set timeecho.main.album_dir="$ALBUM_DIR" || fail "写入 UCI 配置失败"
+    uci set timeecho.main.python="$PYTHON" || fail "写入 UCI 配置失败"
     if [ -n "$PORT" ]; then
-        uci set timeecho.main.port="$PORT"
+        uci set timeecho.main.port="$PORT" || fail "写入 UCI 配置失败"
     else
-        uci -q delete timeecho.main.port
+        uci -q delete timeecho.main.port || true
     fi
-    uci commit timeecho
+    uci commit timeecho || fail "uci commit 失败"
     say "已写入 /etc/config/timeecho："
     uci show timeecho
     cp "$SELF_DIR/timeecho" /etc/init.d/timeecho
@@ -164,7 +187,7 @@ install_systemd() {
     command -v systemctl >/dev/null 2>&1 || fail "找不到 systemctl"
     [ -f "$SELF_DIR/timeecho.service" ] || fail "找不到 $SELF_DIR/timeecho.service"
     cp "$SELF_DIR/timeecho.service" /etc/systemd/system/timeecho.service
-    systemctl daemon-reload
+    systemctl daemon-reload || fail "systemctl daemon-reload 失败"
     systemctl enable timeecho >/dev/null 2>&1 || true
     say "已安装 /etc/systemd/system/timeecho.service 并开启自启"
 }
@@ -179,6 +202,7 @@ install_openrc() {
 }
 
 write_env
+say "正在安装 $SM 服务..."
 case "$SM" in
     procd)   install_procd ;;
     systemd) install_systemd ;;
@@ -191,15 +215,15 @@ cd "$APP_DIR"
 
 case "$SM" in
     procd)
-        /etc/init.d/timeecho restart
+        /etc/init.d/timeecho restart || fail "启动 procd 服务失败"
         /etc/init.d/timeecho status || true
         ;;
     systemd)
-        systemctl restart timeecho
+        systemctl restart timeecho || fail "启动 systemd 服务失败"
         systemctl --no-pager status timeecho || true
         ;;
     openrc)
-        rc-service timeecho restart
+        rc-service timeecho restart || fail "启动 OpenRC 服务失败"
         rc-service timeecho status || true
         ;;
 esac

@@ -761,6 +761,24 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             return None
         return src if src.is_dir() else None
 
+    def _prune_empty_trash_dirs(self) -> int:
+        """自底向上删除回收站中所有空目录（含 .thumbs 下），保留 recyclebin 根目录。"""
+        root = self.recycle_path.resolve()
+        if not root.is_dir():
+            return 0
+        removed = 0
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+            d = Path(dirpath)
+            if d == root:
+                continue
+            try:
+                if not any(d.iterdir()):
+                    d.rmdir()
+                    removed += 1
+            except OSError:  # noqa: BLE001
+                pass
+        return removed
+
     def _ensure_trash_thumb(self, rel: str) -> Path | None:
         """从回收站原图现场生成 webp 缩略图（带缓存）。失败返回 None。"""
         src = self._trash_resolve(rel)
@@ -1174,6 +1192,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 data["items"] = keep
                 data["purged"] = sorted(purged_set)
                 self._write_delete(data)
+                self._prune_empty_trash_dirs()
             else:
                 data["items"] = keep
         self._json_no_store({"ok": True, "purged": purged, "missing": missing,
@@ -1242,6 +1261,18 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             data["deleted_dirs"] = []
             data["purged"] = sorted(purged_set)
             self._write_delete(data)
+            # 彻底清空回收站目录：清掉已彻底删除照片遗留的附属文件（.h265.mp4 / .note.avif 等）、
+            # 孤立缩略图，以及删除/清空过程中留下的空目录。按路径深度倒序，先删文件再删空目录。
+            root = self.recycle_path.resolve()
+            if root.is_dir():
+                for p in sorted(root.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+                    try:
+                        if p.is_file() or p.is_symlink():
+                            p.unlink()
+                        elif p.is_dir() and not any(p.iterdir()):
+                            p.rmdir()
+                    except OSError as exc:  # noqa: BLE001
+                        failures.append(f"{p.relative_to(root)} ({exc})")
         self._json_no_store({"ok": True, "purged_photos": purged_photos,
                              "purged_albums": purged_albums, "failures": failures})
 
@@ -1628,6 +1659,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             data["purged"] = sorted(purged)
             data["deleted_dirs"].pop(idx)
             self._write_delete(data)
+            self._prune_empty_trash_dirs()
         self._json_no_store({"ok": True, "name": str(entry.get("name") or ""), "rel": rel})
 
     def api_album_move(self) -> None:

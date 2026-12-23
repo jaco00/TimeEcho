@@ -8,6 +8,8 @@
 
 > 功能界面一览：照片墙浏览、照片详情、批量压缩转码与相册导入。照片墙素材来自 Unsplash，其余为 TimeEcho 界面演示截图。
 
+> **在线预览 · Live Demo**：<https://jaco00.github.io/TimeEchoDemo/> — 纯静态效果展示（示例照片，无后端，收藏 / 管理 / 工具等写操作不可用。
+
 TimeEcho is a lightweight, offline-first personal photo management and browsing system. It provides a photo browsing experience inspired by PhotoPrism and Immich, while keeping the architecture simple, static, and easy to deploy.
 
 Photos, thumbnails, and index data are generated once on a computer. The entire album directory can then be copied to Windows, NAS, routers, or other devices and browsed through a web browser. No complex installation or continuous background processing is required. The original photo directory structure remains unchanged.
@@ -195,7 +197,7 @@ python serve.py                     # 启动服务，默认端口 50002
 
 ![TimeEcho 工作流程 · TimeEcho workflow](docs/images/workflow.png)
 
-> 图中「相册目录 Album Directory」指初始化时填写的 `photos/`；自动建相册的是它内部的 `albums/` 子目录。
+> 图中「相册目录 Album Directory」指初始化时填写的 `photos/`；自动建相册的是它内部的 `albums/` 子目录。  
 > In the diagram, "Album Directory" means the `photos/` folder you set during init; albums come from its internal `albums/` subfolders.
 
 初始化时填写的 `photos/` 是相册根目录；只有 `photos/albums/` 下的子目录会自动创建相册：
@@ -246,6 +248,7 @@ photos/                         相册根目录 · Album directory
 - 进度写进该目录的 `.cache/tools/import-status.json` 与 `import-progress.jsonl`，页面只在任务运行时轮询（约 0.8 秒），空闲不发送请求；「停止」终止进程组，已完成的部分下次增量会复用。
 - 导入完成后索引与缩略图刷新，目录不变、无需重启；返回相册页会自动重新加载新索引，不用手动 F5。
 - 未设密码时工具页可直接查看；设置密码后，进入工具页需要先用顶栏「管理」登录。
+
 
 ## 批量压缩转码工具（网页）
 
@@ -301,6 +304,10 @@ Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自�
 ## 发布到 GitHub 前
 
 仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不入库。给终端用户分发时，用 `python build_release.py` 同时生成两个包：`TimeEcho-windows-x64.zip`（Windows 生成端，自带 `bin/` 工具 + `site/map.pmtiles`，解压即用）与 `TimeEcho-linux.tar.gz`（Linux/路由器展示端，仅 `serve.py` + `config.example.json` + `tags.json` + `site/` + `deploy/linux/`，不含 exe/DLL/模型/GeoNames，约 34 MB）。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
+
+发布包已接入 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 Actions → Build Release）即自动下载并校验 `ffmpeg.exe` / `ffprobe.exe`（不入库），打包 `TimeEcho-windows-x64.zip` 与 `TimeEcho-linux.tar.gz` 并创建 GitHub Release，无需在本地打包上传。本地仍可运行 `python build_release.py` 生成完全相同的两个包。
+
+独立静态演示已发布到 [jaco00/TimeEchoDemo](https://github.com/jaco00/TimeEchoDemo)，在线预览：[https://jaco00.github.io/TimeEchoDemo/](https://jaco00.github.io/TimeEchoDemo/)（GitHub Pages）。演示目录放在本仓库外（避免演示照片进主仓库），本地工作目录为 `E:/demo/`。它直接复用本项目的原版前端（`index.html` / `app.js` / `style.css` / `i18n`），只通过 `static-bridge.js` 把 `/data`、`/thumb`、`/photos`、`/maps` 指到本地静态文件、`/api/*` 返回静态空数据，并在界面上标注「静态效果展示」、隐藏无真实数据的磁盘占用条、默认中文界面；`refresh.py` 从同级 `photo/` 生成 `data/layout.bin`、静态 JSON 与缩略图（并内联一份 `data-inline.js` 供双击 `file://` 打开），同时从 `map.pmtiles` 导出 z1–z5 的 `maps/{z}/{x}/{y}.jpg` 静态底图瓦片，无需 HTTP Range。也可双击 `index.html` 本地预览（双击时地图底图受浏览器 file:// 限制，需通过 HTTP 或 GitHub Pages 查看）；换图片目录用 `python refresh.py D:/其他图片目录`。
 
 ## License
 

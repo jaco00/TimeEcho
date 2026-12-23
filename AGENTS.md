@@ -154,6 +154,7 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 2. `.gitignore` 至少包含：`config.json`、`serve_state.json`、`admin.json`、`*.log`、`bin/`、`__pycache__/`、`.albumdata/`、`.cache/`、原图目录（`.albumdata/` 含回收站和封面等个人数据，`.cache/` 含全部派生数据，都不入库）。`bin/` 里只例外保留 `bin/vmaf.json`；avifenc / avifdec / magick / ffmpeg / ffprobe 的二进制不提交到仓库，只通过 `build_release.py` 打进 release zip。`site/maps/` 与 `site/maps.bak/` 原始瓦片可由 `fetch_tiles.py` 重新下载，已排除；`site/map.pmtiles`（约 40 MB）与 `site/vendor/` 的 MapLibre、pmtiles.js 需入库（离线依赖）。
 3. 确认仓库里没有 `admin.json`、真实照片、GeoNames 数据以外的个人数据。
 4. README 顶部的本地路径改成示例写法，并说明首次使用如何复制 example 配置。
+5. 自动发布由 `.github/workflows/release.yml` 负责：推送 `v*` 标签或手动触发时，在 CI 中从 npmmirror 下载并校验 `ffmpeg.exe` / `ffprobe.exe` 的 SHA-256（主源 BtbN 9.0.3 tar.xz，备用源 Gyan 6.1.1 gz），再调用 `build_release.py` 产出 Windows zip 与 Linux tar.gz，用 `gh release create` 发布。不要把 ffmpeg 提交进仓库，也不要在仓库里另建下载脚本。
 
 ---
 

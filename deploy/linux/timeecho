@@ -1,14 +1,14 @@
 #!/bin/sh /etc/rc.common
 #
-# PhotoAlbum 静态相册服务 — OpenWrt/ImmortalWrt procd init 脚本
+# TimeEcho 静态相册服务 — OpenWrt/ImmortalWrt procd init 脚本
 #
-# 设计：路径不写死在这里，全部来自 UCI 配置 /etc/config/photoalbum。
+# 设计：路径不写死在这里，全部来自 UCI 配置 /etc/config/timeecho。
 #       安装请用同目录的 install.sh，它会生成配置、装好脚本并启动。
 #
 # 安装后日常：
-#   /etc/init.d/photoalbum start|stop|restart|status
-#   uci show photoalbum          # 查看当前配置
-#   logread -f | grep photoalbum # 看日志
+#   /etc/init.d/timeecho start|stop|restart|status
+#   uci show timeecho          # 查看当前配置
+#   logread -f | grep timeecho # 看日志
 #
 # 崩溃后由 procd 自动拉起（respawn 3600 5 0 = 无限重启）。
 
@@ -16,14 +16,14 @@ USE_PROCD=1
 START=95
 STOP=10
 
-# 仅当 /etc/config/photoalbum 缺失时的兜底值；正常安装后不会用到。
-DEFAULT_APP_DIR=/data/photo
-DEFAULT_ALBUM_DIR=/data/photo
+# 仅当 /etc/config/timeecho 缺失时的兜底值；正常安装后不会用到。
+DEFAULT_APP_DIR=/opt/timeecho
+DEFAULT_ALBUM_DIR=/opt/timeecho
 DEFAULT_PYTHON=/usr/bin/python3
 
 # 从 UCI 读取配置。config_get 的最后一个参数是默认值。
 load_settings() {
-    config_load photoalbum 2>/dev/null
+    config_load timeecho 2>/dev/null
     config_get APP_DIR   main app_dir   "$DEFAULT_APP_DIR"
     config_get ALBUM_DIR main album_dir "$DEFAULT_ALBUM_DIR"
     config_get PYTHON    main python    "$DEFAULT_PYTHON"
@@ -33,27 +33,27 @@ load_settings() {
 check_paths() {
     local tag="$1"
     if [ ! -x "$PYTHON" ]; then
-        echo "photoalbum[$tag]: 找不到 python3 ($PYTHON)，请 opkg install python3 或改 UCI 的 python" >&2
+        echo "timeecho[$tag]: 找不到 python3 ($PYTHON)，请 opkg install python3 或改 UCI 的 python" >&2
         return 1
     fi
     if [ ! -f "$APP_DIR/serve.py" ]; then
-        echo "photoalbum[$tag]: 找不到 $APP_DIR/serve.py，请检查 UCI 的 app_dir" >&2
+        echo "timeecho[$tag]: 找不到 $APP_DIR/serve.py，请检查 UCI 的 app_dir" >&2
         return 1
     fi
     if [ ! -f "$APP_DIR/config.json" ]; then
-        echo "photoalbum[$tag]: 找不到 $APP_DIR/config.json，请检查 UCI 的 app_dir" >&2
+        echo "timeecho[$tag]: 找不到 $APP_DIR/config.json，请检查 UCI 的 app_dir" >&2
         return 1
     fi
     if [ ! -d "$APP_DIR/site" ]; then
-        echo "photoalbum[$tag]: 找不到 $APP_DIR/site（前端页面目录），请检查 UCI 的 app_dir" >&2
+        echo "timeecho[$tag]: 找不到 $APP_DIR/site（前端页面目录），请检查 UCI 的 app_dir" >&2
         return 1
     fi
     if [ ! -d "$ALBUM_DIR" ]; then
-        echo "photoalbum[$tag]: 找不到相册目录 $ALBUM_DIR，请检查挂载与 UCI 的 album_dir" >&2
+        echo "timeecho[$tag]: 找不到相册目录 $ALBUM_DIR，请检查挂载与 UCI 的 album_dir" >&2
         return 1
     fi
     if [ ! -d "$ALBUM_DIR/.albumdata" ] || [ ! -d "$ALBUM_DIR/.cache/thumbnail" ]; then
-        echo "photoalbum[$tag]: $ALBUM_DIR 下缺少 .albumdata 或 .cache/thumbnail，请在电脑上先运行 gen_album.py" >&2
+        echo "timeecho[$tag]: $ALBUM_DIR 下缺少 .albumdata 或 .cache/thumbnail，请在电脑上先运行 gen_album.py" >&2
         return 1
     fi
     return 0
@@ -63,7 +63,7 @@ start_service() {
     load_settings
     check_paths start || return 1
 
-    procd_open_instance photoalbum
+    procd_open_instance timeecho
     procd_set_param command "$PYTHON" "$APP_DIR/serve.py"
     # 每次启动重新绑定路径：serve.py 会把真实路径写进 $APP_DIR/serve_state.json。
     procd_append_param command --source "$ALBUM_DIR"
@@ -83,11 +83,11 @@ status() {
     local pid
     pid=$(ps 2>/dev/null | grep -F "$APP_DIR/serve.py" | grep -v grep | awk '{print $1}' | head -n1)
     if [ -n "$pid" ]; then
-        echo "photoalbum: 运行中 (PID $pid)"
+        echo "timeecho: 运行中 (PID $pid)"
         echo "  程序: $APP_DIR/serve.py"
         echo "  相册: $ALBUM_DIR"
         return 0
     fi
-    echo "photoalbum: 未运行"
+    echo "timeecho: 未运行"
     return 1
 }

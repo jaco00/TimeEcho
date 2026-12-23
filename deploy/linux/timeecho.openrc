@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+# TimeEcho OpenRC 服务（Alpine）
+
+name="TimeEcho"
+description="TimeEcho static photo album"
+
+command="/opt/timeecho/run.sh"
+command_background="yes"
+pidfile="/run/timeecho.pid"
+
+depend() {
+    need net
+}

@@ -2001,14 +2001,25 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         image_tools.sort(key=lambda t: t["priority"])
         image_q = image_tools[0]["quality"] if image_tools else {"name": "QUALITY", "default": 85}
 
+        def speed_default(mode: dict, param: str) -> str:
+            for row in mode.get("parameters") or []:
+                for i in range(len(row) - 1):
+                    if row[i] == param:
+                        return str(row[i + 1])
+            return ""
+
         video_modes = []
         ffmpeg = tools.get("ffmpeg") or {}
         modes = ffmpeg.get("modes") or {}
         for mode_id, mode in modes.items():
             q = quality_of(mode)
+            sp = mode.get("speed_param") or ""
             video_modes.append({
                 "id": mode_id,
                 "quality": q,
+                "speedParam": sp,
+                "speedDefault": speed_default(mode, sp) if sp else "",
+                "speedMap": mode.get("speed_map") or {},
             })
         obj = {
             "ok": True,
@@ -2127,6 +2138,9 @@ class AlbumHandler(SimpleHTTPRequestHandler):
 
         image_q = _q(body.get("imageQuality"), 1, 100)
         video_q = _q(body.get("videoQuality"), 0, 51)
+        video_speed = str(body.get("videoSpeed") or "").strip()
+        if video_speed not in ("fast", "normal", "slow"):
+            video_speed = ""
         try:
             cfg_raw = json.loads((here / "tools.json").read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
@@ -2175,6 +2189,8 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 cmd += ["--image-quality", str(image_q)]
             if video_q is not None:
                 cmd += ["--video-quality", str(video_q)]
+            if video_speed:
+                cmd += ["--video-speed", video_speed]
             if show_details:
                 cmd += ["--show-details"]
             # 脚本自己写状态快照；这里先落一个 starting，前端立刻能看到。

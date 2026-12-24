@@ -812,6 +812,7 @@ class Config:
             protect_dovi_source=_policy_bool(vp.get("ProtectDoviSource"), True),
             force_main10=_policy_bool(vp.get("QsvForceMain10"), False))
         self.tools: dict = raw.get("tools", {})
+        self.speed_override: str = ""   # 本次运行的编码速度档（fast/normal/slow），不写回配置
         self.bin_dirs = [p for p in bin_dirs if p]
         self._exe_cache: Dict[str, Optional[str]] = {}
         # zip 交互里临时改的模板变量：{工具名: {mode: {VAR: value}}}
@@ -952,6 +953,14 @@ class Config:
             cmap[key].sort(key=lambda c: c.priority)
         return cmap, image_exts, video_exts
 
+    def speed_value(self, mode: str) -> Optional[tuple]:
+        """返回当前模式下 (speed_param, 目标值)；配置或档位缺失时返回 None。"""
+        modes = ((self.tools.get("ffmpeg") or {}).get("modes") or {})
+        m = modes.get(mode) or {}
+        val = (m.get("speed_map") or {}).get(self.speed_override)
+        param = m.get("speed_param") or ""
+        return (param, val) if (param and val) else None
+
     def cpu_fallback_cmd(self, t: "Task") -> Optional["Cmd"]:
         """硬编失败时，用同一个 ffmpeg 的 cpu 模板现场构造一条重试命令。
 
@@ -976,6 +985,9 @@ class Config:
         argv = [a.replace("$IN$", str(t.src)).replace("$OUT$", str(t.tmp))
                 for a in argv]
         argv = with_stats_period(argv, exe)
+        sv = self.speed_value("cpu")
+        if sv:
+            argv = replace_speed_arg(argv, *sv)
         return Cmd(tool="ffmpeg(cpu)", argv=[exe] + argv)
 
     def _build_checkers(self) -> List[Checker]:
@@ -1003,6 +1015,42 @@ class Config:
 
     def default_workers(self) -> int:
         return max(1, (os.cpu_count() or 2) - self.reserved)
+
+
+def replace_speed_arg(argv: List[str], param: str, val: str) -> List[str]:
+    """替换命令模板里速度参数后面的字面量（如 -preset medium -> -preset slow）。"""
+    out = list(argv)
+    for i in range(len(out) - 1):
+        if out[i] == param:
+            out[i + 1] = val
+    return out
+
+
+def apply_speed_override(cfg: Config, speed: str) -> None:
+    """按 tools.json 的 speed_map 把 fast/normal/slow 映射为当前编码器的真实参数值。
+
+    与 --video-quality 一致：只改内存中的命令表，绝不写回 tools.json。
+    """
+    if speed not in ("fast", "normal", "slow"):
+        return
+    modes = ((cfg.tools.get("ffmpeg") or {}).get("modes") or {})
+    mode = cfg.encoder if cfg.encoder in modes else ("cpu" if "cpu" in modes else "")
+    if not mode:
+        return
+    sv = ((modes.get(mode) or {}).get("speed_map") or {}).get(speed)
+    param = (modes.get(mode) or {}).get("speed_param") or ""
+    if not sv or not param:
+        return
+    cfg.speed_override = speed
+    for key, cmds in list(cfg.command_map.items()):
+        if not any(c.category == KIND_VIDEO for c in cmds):
+            continue
+        cfg.command_map[key] = [
+            ToolCmd(name=c.name, exe=c.exe,
+                    argv=replace_speed_arg(c.argv, param, sv),
+                    priority=c.priority, category=c.category)
+            for c in cmds
+        ]
 
 
 # ---------------------------------------------------------------- 任务
@@ -3420,6 +3468,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="只覆盖指定图片工具的质量变量，可重复；优先于 --image-quality")
     p.add_argument("--video-quality", type=int, default=None, metavar="N",
                    help="覆盖当前编码器模板里的质量变量（本次运行，不写 tools.json）")
+    p.add_argument("--video-speed", choices=("fast", "normal", "slow"), default=None,
+                   help="按 tools.json 的 speed_map 覆盖视频编码速度档（本次运行，不写 tools.json）")
     p.add_argument("--force-ui", action="store_true",
                    help="非终端也强制实时重绘（调试用）")
     p.add_argument("--ui-rate", type=float, default=0.4, metavar="SEC",
@@ -3509,6 +3559,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[错误] 配置加载失败：{e}", file=sys.stderr)
         return 2
+
+    # 编码速度档：按 tools.json 的 speed_map 映射到各编码器的真实参数值，仅本次运行生效。
+    if getattr(opts, "video_speed", None):
+        apply_speed_override(cfg, opts.video_speed)
 
     # 网页调用可覆盖质量：变量名从 tools.json 的 template_parameters 里取，
     # 这里只改本次运行的命令表，绝不写回配置文件。

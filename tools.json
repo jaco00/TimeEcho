@@ -68,6 +68,8 @@
       "modes": {
 
         "cpu": {
+          "speed_param": "-preset",
+          "speed_map": {"fast": "fast", "normal": "medium", "slow": "slow"},
           "template_parameters": {
             "CRF": 23
           },
@@ -92,6 +94,8 @@
         },
 
         "qsv": {
+          "speed_param": "-preset",
+          "speed_map": {"fast": "fast", "normal": "medium", "slow": "slower"},
           "template_parameters": {
             "QUALITY": 21
           },
@@ -115,6 +119,8 @@
         },
 
         "vcn": {
+          "speed_param": "-quality",
+          "speed_map": {"fast": "speed", "normal": "balanced", "slow": "quality"},
           "template_parameters": {
             "QP": 25
           },
@@ -141,6 +147,8 @@
         },
 
         "nvenc": {
+          "speed_param": "-preset",
+          "speed_map": {"fast": "p2", "normal": "p4", "slow": "p6"},
           "template_parameters": {
             "CQ": 25
           },

@@ -2083,7 +2083,8 @@
       fetch('/api/tools/capabilities', { credentials: 'same-origin' })
         .then(r => r.json()).then(applyAlbumDir).catch(() => {});
     }
-    if (!transcodeCfg.ready) loadTranscodeConfig(); else applyVideoQuality();
+    if (!transcodeCfg.ready) loadTranscodeConfig();
+    else { applyVideoQuality(); applyEncodingSpeed(); }
     // 每次进入工具页都先清空显示；只有本次会话启动过任务才保留结果。
     if (!transTool.live) resetTransDisplay();
     // 进入页面只拉一次；只有发现任务仍在跑才由它启动轮询。
@@ -2102,11 +2103,37 @@
   }
 
   // 压缩质量参数：名字与默认值全部来自 tools.json（经 /api/tools/transcode-config）。
-  const transcodeCfg = { modes: new Map(), imageTools: new Map(), ready: false, cap: null };
+  const transcodeCfg = { modes: new Map(), speedModes: new Map(), imageTools: new Map(), ready: false, cap: null };
   const ENCODER_LABELS = {
     auto: t("Auto Detect"), cpu: 'CPU (libx265)', qsv: 'Intel QSV',
     nvenc: 'NVIDIA NVENC', vcn: 'AMD VCN',
   };
+  // 接口不可用时的静态兜底（与 tools.json 的 speed_map 一致），保证演示页也能显示映射。
+  const FALLBACK_SPEED_MODES = {
+    cpu:   { speedParam: '-preset',  speedDefault: 'medium',  speedMap: { fast: 'fast', normal: 'medium', slow: 'slow' } },
+    qsv:   { speedParam: '-preset',  speedDefault: 'slower',  speedMap: { fast: 'fast', normal: 'medium', slow: 'slower' } },
+    vcn:   { speedParam: '-quality', speedDefault: 'quality', speedMap: { fast: 'speed', normal: 'balanced', slow: 'quality' } },
+    nvenc: { speedParam: '-preset',  speedDefault: 'p4',      speedMap: { fast: 'p2', normal: 'p4', slow: 'p6' } },
+  };
+
+  function applyEncodingSpeed() {
+    const sel = $('#cmpEncoder'), speedSel = $('#cmpSpeed');
+    if (!sel || !speedSel) return;
+    let id = sel.value || 'auto';
+    let spec = transcodeCfg.speedModes.get(id);
+    if (!spec && id === 'auto') spec = transcodeCfg.speedModes.get('cpu');
+    if (!spec) spec = FALLBACK_SPEED_MODES[id === 'auto' ? 'cpu' : id] || FALLBACK_SPEED_MODES.cpu;
+    const map = spec.speedMap || {};
+    const def = spec.speedDefault || '';
+    const prev = speedSel.value;
+    const opts = [['', '默认' + (def ? '(' + def + ')' : '')]];
+    for (const k of ['fast', 'normal', 'slow']) {
+      if (map[k]) opts.push([k, k + '(' + map[k] + ')']);
+    }
+    speedSel.innerHTML = opts.map(([v, label]) =>
+      `<option value="${v}">${label}</option>`).join('');
+    if (opts.some(([v]) => v === prev)) speedSel.value = prev;
+  }
 
   function applyVideoQuality() {
     const sel = $('#cmpEncoder');
@@ -2142,6 +2169,7 @@
       }
       if (!d.ok) return;
       transcodeCfg.modes = new Map((d.videoModes || []).map(m => [m.id, m.quality]));
+      transcodeCfg.speedModes = new Map((d.videoModes || []).map(m => [m.id, m]));
       transcodeCfg.imageTools = new Map((d.imageTools || []).map(t => [t.name, t]));
       transcodeCfg.ready = true;
       const sel = $('#cmpEncoder');
@@ -2163,8 +2191,10 @@
         if (input && tool.quality?.default != null) input.value = tool.quality.default;
       }
       applyVideoQuality();
+      applyEncodingSpeed();
     } catch (_) {
-      // 接口不可用时保留 HTML 里的静态默认值，不影响演示。
+      // 接口不可用时保留 HTML 里的静态默认值，并填充映射兜底，不影响演示。
+      applyEncodingSpeed();
     }
   }
 
@@ -2502,7 +2532,8 @@
         credentials: 'same-origin',
         body: JSON.stringify({ source, destination: target, kind, encoder, workers,
           imageQualities, showDetails,
-          videoQuality: Number($('#cmpVideoQ').value) || null }),
+          videoQuality: Number($('#cmpVideoQ').value) || null,
+          videoSpeed: $('#cmpSpeed')?.value || null }),
       });
       const d = await r.json();
       if (!d.ok) { cmpMsg(d.error || t("Start failed")); $('#cmpStart').disabled = false; return; }
@@ -3994,7 +4025,7 @@
   $('#rtModelBtn').addEventListener('click', () => startSetup('model'));
   $('#rtCancel').addEventListener('click', stopSetup);
 
-  $('#cmpEncoder').addEventListener('change', applyVideoQuality);
+  $('#cmpEncoder').addEventListener('change', () => { applyVideoQuality(); applyEncodingSpeed(); });
   $('#cmpTarget').addEventListener('input', syncTargetHint);
   $('#cmpStart').addEventListener('click', startTranscode);
   $('#cmpStop').addEventListener('click', stopTranscode);

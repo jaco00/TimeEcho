@@ -85,6 +85,7 @@
   "avifenc Quality": "avifenc 质量",
   "magick Quality": "magick 质量",
   "Video CRF": "视频 CRF",
+  "Encoding Speed": "编码速度",
   "Image Threads (1-16)": "图片并发线程（1–16）",
   "Video Concurrency": "视频并发",
   "Skip existing outputs": "跳过已存在的产物",

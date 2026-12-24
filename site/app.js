@@ -2356,7 +2356,7 @@
       $('#cmpCurrentBar').style.width = (cur.pct == null ? 0 : Math.min(100, cur.pct)) + '%';
       $('#cmpCurrentPct').textContent = cur.pct == null ? '—' : cur.pct.toFixed(1) + '%';
       $('#cmpCurrentDetail').textContent =
-        `${fmtSize(cur.cur || 0)} / ${fmtSize(cur.dur || 0)} · ${(cur.speed || 0).toFixed(1)}x`;
+        `${fmtClock(cur.cur || 0)} / ${fmtClock(cur.dur)} · ${(cur.speed || 0).toFixed(1)}x`;
     } else {
       $('#cmpCurrentBox').classList.add('hidden');
     }
@@ -4231,6 +4231,13 @@
     sec = Math.round(sec);
     const m = Math.floor(sec / 60), s = sec % 60;
     return `${m}:${String(s).padStart(2, '0')}`;
+  }
+  function fmtClock(sec) {
+    if (sec == null || sec < 0) return '--:--';
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+             : `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
   }
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, (c) =>

@@ -854,7 +854,7 @@ html.light .grp-sel.on,html.light .grp-sel.partial{background:#3457d5;color:#fff
 .cmp-kind strong{font-size:16px;font-variant-numeric:tabular-nums}
 .cmp-kind strong.good{color:#37cf90}
 .cmp-table{overflow-x:auto}
-.cmp-row{display:grid;grid-template-columns:60px minmax(220px,2fr) 48px 82px 82px 74px 82px 92px 62px;
+.cmp-row{display:grid;grid-template-columns:60px minmax(220px,2fr) 48px 82px 82px 74px 82px 132px 62px;
   gap:8px;align-items:center;padding:9px 10px;border-radius:8px;font-size:11px;font-variant-numeric:tabular-nums}
 .cmp-row:nth-child(odd){background:var(--panel2)}
 .cmp-row.head{background:transparent;color:var(--muted);font-size:11px;font-weight:600;padding-bottom:6px}
@@ -863,7 +863,7 @@ html.light .grp-sel.on,html.light .grp-sel.partial{background:#3457d5;color:#fff
 .cmp-row .st.done{color:#37cf90;background:rgba(55,207,144,.13)}
 .cmp-row .st.warn{color:var(--accent);background:rgba(91,157,255,.14)}
 .cmp-row .st.fail{color:#ff9a9a;background:rgba(255,122,122,.12)}
-.cmp-row .ratio{font-weight:600;text-align:right}
+.cmp-row .ratio{font-weight:600;text-align:left}
 .cmp-row .ratio.good{color:#37cf90}
 .cmp-row .ratio.mid{color:#f0ad4e}
 .cmp-row .ratio.low{color:#ff7a7a}

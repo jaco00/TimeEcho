@@ -1141,7 +1141,13 @@ def cmds_for(t: Task, cfg: Config) -> List[Cmd]:
                 for a in c.argv]
         if t.kind == KIND_VIDEO:
             argv = with_stats_period(argv, c.exe)
-        out.append(Cmd(tool=c.name, argv=[c.exe] + argv))
+        tool = c.name
+        if t.kind == KIND_VIDEO:
+            codec = next((argv[i + 1] for i in range(len(argv) - 1)
+                          if argv[i] == "-c:v"), "")
+            if codec:
+                tool = f"{c.name}({codec})"
+        out.append(Cmd(tool=tool, argv=[c.exe] + argv))
     return out
 
 

@@ -830,6 +830,9 @@ class Config:
         self.param_overrides = ov or {}
         self.command_map, self.image_exts, self.video_exts = \
             self._build_map(self.encoder)
+        # 重算命令表会覆盖掉之前写入 argv 的速度档，这里按 tools.json 重新映射。
+        if self.speed_override:
+            apply_speed_override(self, self.speed_override)
 
     def template_for(self, name: str,
                      mode: str = "default") -> Tuple[list, dict]:
@@ -3560,9 +3563,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[错误] 配置加载失败：{e}", file=sys.stderr)
         return 2
 
-    # 编码速度档：按 tools.json 的 speed_map 映射到各编码器的真实参数值，仅本次运行生效。
-    if getattr(opts, "video_speed", None):
-        apply_speed_override(cfg, opts.video_speed)
+    # 编码速度档：先记下档位，待所有参数覆盖完成后再映射到命令表（仅本次运行生效）。
+    cfg.speed_override = getattr(opts, "video_speed", None) or ""
 
     # 网页调用可覆盖质量：变量名从 tools.json 的 template_parameters 里取，
     # 这里只改本次运行的命令表，绝不写回配置文件。
@@ -3613,6 +3615,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if key:
                 ov.setdefault("ffmpeg", {}).setdefault(mode, {})[key] = str(opts.video_quality)
         cfg.set_param_overrides(ov)
+
+    # 编码速度档必须在命令表最终确定后应用，避免被质量覆盖重建的命令表冲掉。
+    if cfg.speed_override:
+        apply_speed_override(cfg, cfg.speed_override)
 
     opts.progress = None
     if opts.progress_jsonl:

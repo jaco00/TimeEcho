@@ -26,18 +26,19 @@
   <main class="content">
     <section class="row" id="favRow">
       <div class="row-head">
-        <h2>收藏夹</h2>
+        <h2>快捷入口</h2>
         <span id="favSub" class="row-sub"></span>
       </div>
-      <div class="cards" id="favCards"></div>
+      <div class="cards shortcut-cards" id="favCards"></div>
     </section>
 
-    <section class="row" id="albumRow">
+    <section class="row album-row" id="albumRow">
       <div class="row-head">
         <h2>相册</h2>
         <span id="albumSub" class="row-sub"></span>
+        <span id="albumPageInfo" class="page-info"></span>
       </div>
-      <div class="cards" id="albumCards"></div>
+      <div class="album-grid" id="albumCards"></div>
     </section>
 
     <section class="row" id="dirRow">
@@ -45,12 +46,12 @@
         <h2>目录浏览</h2>
         <span id="dirSub" class="row-sub"></span>
       </div>
-      <div class="cards" id="dirCards"></div>
+      <div class="cards scroll-cards" id="dirCards"></div>
     </section>
   </main>
 
   <footer class="hint">
-    <span>方向键选择</span><span>确认键进入</span><span>返回键退出</span>
+    <span>方向键选择</span><span>确认键进入</span><span>相册左右键翻页</span><span>返回键退出</span>
   </footer>
 </div>
 
@@ -63,7 +64,7 @@
   </header>
   <main class="dir-main">
     <div class="row-head"><h2>目录浏览</h2><span id="dirPathText" class="row-sub"></span></div>
-    <div class="cards" id="dirViewCards"></div>
+    <div class="cards scroll-cards" id="dirViewCards"></div>
   </main>
   <footer class="hint">
     <span>◀ ▶ 选择</span><span>确认键打开 / 播放</span><span>返回键上一级</span>
@@ -81,8 +82,15 @@
     <div class="slide-title" id="slideTitle"></div>
     <div class="slide-meta" id="slideMeta"></div>
   </div>
+  <div id="slideControls" class="slide-controls">
+    <button id="prevBtn" type="button">上一张</button>
+    <button id="pauseBtn" type="button">暂停</button>
+    <button id="nextBtn" type="button">下一张</button>
+    <button id="fsBtn" type="button">全屏</button>
+    <button id="exitBtn" type="button">退出</button>
+  </div>
   <div class="slide-hint">
-    <span>◀ ▶ 切换</span><span>确认 / 空格 暂停</span><span>返回 退出</span>
+    <span>◀ ▶ 切换</span><span>确认 / 空格 暂停</span><span>菜单键 / F 全屏</span><span>返回 退出</span>
   </div>
 </div>
 

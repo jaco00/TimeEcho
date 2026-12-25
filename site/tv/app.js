@@ -5,6 +5,8 @@
   const REC = 40;
   const FLAG = { VIDEO: 1, GPS: 2, FAV: 4, PAIRED: 8, LIVE: 16 };
   const SLIDE_MS = 6000;
+  const ALBUM_COLS = 5;
+  const ALBUM_PAGE_SIZE = ALBUM_COLS * 2;
   const ROW_ORDER = ['favRow', 'albumRow', 'dirRow'];
 
   // 三种部署的数据前缀，启动时按顺序探测第一个可用的：
@@ -37,6 +39,8 @@
   let dirMap = new Map(), dirStack = [];
   let view = 'home';                 // home | dir | slideshow
   let focusables = [], homeFocusables = [], focusIdx = 0;
+  let albumCollections = [], albumPage = 0;
+  let shortcutEntries = [], albumEntries = [], dirEntries = [];
 
   function progress(pct, msg) {
     loadingBar.style.width = pct + '%';
@@ -279,14 +283,17 @@
     return el;
   }
 
-  function render(favItems, albumCollections, topDirs, total) {
+  function render(favItems, albums, topDirs, total) {
     const favBox = $('#favCards'), albBox = $('#albumCards'), dirBox = $('#dirCards');
+    albumCollections = albums;
+    albumPage = 0;
+    shortcutEntries = []; albumEntries = []; dirEntries = [];
     favBox.innerHTML = ''; albBox.innerHTML = ''; dirBox.innerHTML = '';
-    focusables = [];
 
-    $('#stats').textContent = `${total.toLocaleString()} 张照片 · ${albumCollections.length} 个相册`;
-    $('#favSub').textContent = favItems.length ? `${favItems.length} 张精选 · 自动播放` : '尚未收藏照片';
-    $('#albumSub').textContent = `${albumCollections.length} 个相册 · 新的在前`;
+    const allVisible = items.filter(it => !isHidden(moves[it.src] || it.src));
+    $('#stats').textContent = `${allVisible.length.toLocaleString()} 张照片 · ${albums.length} 个相册`;
+    $('#favSub').textContent = `${favItems.length} 张精选 · ${allVisible.length.toLocaleString()} 张全部照片`;
+    $('#albumSub').textContent = `${albums.length} 个相册 · 新的在前`;
     $('#dirSub').textContent = `${topDirs.length} 个顶层目录 · 可逐级进入`;
 
     const favCollection = { title: '收藏夹', items: favItems, extraCovers: favItems.slice(1, 3) };
@@ -296,16 +303,16 @@
       hero: true, badge: '★ 收藏', action: () => openSlideshow(favCollection),
     });
     favBox.appendChild(favCard);
-    focusables.push({ el: favCard, row: 'favRow' });
+    shortcutEntries.push({ el: favCard, row: 'favRow' });
 
-    for (const a of albumCollections) {
-      const el = makeCard({
-        title: prettyName(a.title), sub: a.sub, coverItem: a.cover,
-        action: () => openSlideshow(a),
-      });
-      albBox.appendChild(el);
-      focusables.push({ el, row: 'albumRow' });
-    }
+    const allCollection = { title: '全部照片', items: allVisible, extraCovers: allVisible.slice(1, 3) };
+    const allCard = makeCard({
+      title: '全部照片', sub: `${allVisible.length.toLocaleString()} 张 · 自动播放`,
+      coverItem: allVisible[0] || null, extraCovers: allCollection.extraCovers,
+      hero: true, badge: '照片', action: () => openSlideshow(allCollection),
+    });
+    favBox.appendChild(allCard);
+    shortcutEntries.push({ el: allCard, row: 'favRow' });
 
     for (const d of topDirs) {
       const el = makeCard({
@@ -314,11 +321,41 @@
         action: () => openDir(d.path),
       });
       dirBox.appendChild(el);
-      focusables.push({ el, row: 'dirRow' });
+      dirEntries.push({ el, row: 'dirRow' });
     }
 
+    renderAlbumPage();
     homeFocusables = focusables.slice();
     setFocus(0);
+  }
+
+  function renderAlbumPage() {
+    const box = $('#albumCards');
+    box.innerHTML = '';
+    albumEntries = [];
+    const pages = Math.max(1, Math.ceil(albumCollections.length / ALBUM_PAGE_SIZE));
+    albumPage = Math.max(0, Math.min(pages - 1, albumPage));
+    const start = albumPage * ALBUM_PAGE_SIZE;
+    const list = albumCollections.slice(start, start + ALBUM_PAGE_SIZE);
+    list.forEach((a, i) => {
+      const el = makeCard({
+        title: prettyName(a.title), sub: a.sub, coverItem: a.cover,
+        action: () => openSlideshow(a),
+      });
+      box.appendChild(el);
+      albumEntries.push({ el, row: 'albumRow', albumIndex: start + i });
+    });
+    $('#albumPageInfo').textContent = `第 ${albumPage + 1} / ${pages} 页 · 左右键翻页`;
+    focusables = [...shortcutEntries, ...albumEntries, ...dirEntries];
+    homeFocusables = focusables.slice();
+  }
+
+  function goToAlbum(index) {
+    if (index < 0 || index >= albumCollections.length) return;
+    albumPage = Math.floor(index / ALBUM_PAGE_SIZE);
+    renderAlbumPage();
+    const local = index % ALBUM_PAGE_SIZE;
+    setFocus(shortcutEntries.length + local);
   }
 
   // ---------- 目录浏览 ----------
@@ -399,20 +436,75 @@
     focusables.forEach((f, idx) => f.el.classList.toggle('focus', idx === focusIdx));
     focusables[focusIdx].el.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
   }
-  function moveRow(dir) {
+  function activateFocus() {
+    const f = focusables[focusIdx];
+    if (f) f.el.click();
+  }
+  function moveHorizontal(delta) {
+    if (view !== 'home') { setFocus(focusIdx + delta); return; }
+    const cur = focusables[focusIdx];
+    if (!cur) return;
+    if (cur.row === 'albumRow') {
+      goToAlbum(cur.albumIndex + delta);
+      return;
+    }
+    const rowItems = focusables.filter(f => f.row === cur.row);
+    const pos = rowItems.indexOf(cur);
+    const next = pos + delta;
+    if (next < 0 || next >= rowItems.length) return;
+    setFocus(focusables.indexOf(rowItems[next]));
+  }
+  function moveVertical(dir) {
     if (view !== 'home') return;
-    const cur = focusables[focusIdx]?.row || 'favRow';
-    const next = ROW_ORDER[Math.max(0, Math.min(ROW_ORDER.length - 1, ROW_ORDER.indexOf(cur) + dir))];
-    const idx = focusables.findIndex(f => f.row === next);
-    if (idx >= 0) setFocus(idx);
+    const cur = focusables[focusIdx];
+    if (!cur) return;
+    if (cur.row === 'favRow') {
+      const idx = focusables.findIndex(f => f.row === 'albumRow');
+      if (idx >= 0) setFocus(idx);
+    } else if (cur.row === 'dirRow') {
+      const idx = focusables.findIndex(f => f.row === 'albumRow');
+      if (idx >= 0) setFocus(idx);
+    } else if (cur.row === 'albumRow') {
+      const local = albumEntries.indexOf(cur);
+      if (dir < 0 && local >= ALBUM_COLS) {
+        goToAlbum(cur.albumIndex - ALBUM_COLS);
+      } else if (dir > 0 && local + ALBUM_COLS < albumEntries.length) {
+        goToAlbum(cur.albumIndex + ALBUM_COLS);
+      } else if (dir < 0) {
+        const idx = focusables.findIndex(f => f.row === 'favRow');
+        if (idx >= 0) setFocus(idx);
+      } else {
+        const idx = focusables.findIndex(f => f.row === 'dirRow');
+        if (idx >= 0) setFocus(idx);
+      }
+    }
   }
 
   // ---------- 幻灯片 ----------
   let slideItems = [], slideIdx = 0, slideTitle = '';
   let playing = false, paused = false, slideStart = 0, slideElapsed = 0, slideTimer = null;
+  let immersive = false, controlsTimer = null;
 
   const slideImg = $('#slideImg'), slideVideo = $('#slideVideo');
-  const slideProgress = $('#slideProgress');
+  const slideProgress = $('#slideProgress'), slideControls = $('#slideControls');
+
+  function showControls() {
+    slideshow.classList.remove('controls-hidden');
+    clearTimeout(controlsTimer);
+    if (playing) controlsTimer = setTimeout(() => slideshow.classList.add('controls-hidden'), 3200);
+  }
+  function toggleImmersive() {
+    immersive = !immersive;
+    slideshow.classList.toggle('immersive', immersive);
+    $('#fsBtn').textContent = immersive ? '退出全屏' : '全屏';
+    if (immersive) {
+      const p = document.documentElement.requestFullscreen?.();
+      if (p && p.catch) p.catch(() => {});
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch?.(() => {});
+    }
+    showControls();
+  }
 
   function openSlideshow(collection, start = 0) {
     if (!collection || !collection.items.length) return;
@@ -424,13 +516,19 @@
     slideshow.classList.remove('hidden');
     view = 'slideshow';
     playing = true;
+    $('#pauseBtn').textContent = '暂停';
     renderSlide();
+    showControls();
+    // TV/浏览器全屏：需要用户手势（进入幻灯片通常由确认键触发），失败则保留沉浸式页面全屏
+    const fp = document.documentElement.requestFullscreen?.();
+    if (fp && fp.catch) fp.catch(() => {});
   }
   function closeSlideshow() {
     playing = false; paused = false;
-    clearTimeout(slideTimer);
+    clearTimeout(slideTimer); clearTimeout(controlsTimer);
     slideVideo.pause(); slideVideo.removeAttribute('src'); slideVideo.load();
     slideshow.classList.add('hidden');
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch?.(() => {});
     if (dirStack.length) { view = 'dir'; dirView.classList.remove('hidden'); }
     else { view = 'home'; home.classList.remove('hidden'); }
   }
@@ -504,36 +602,49 @@
       clearTimeout(slideTimer);
       slideProgress.style.width = (Math.min(1, slideElapsed / SLIDE_MS) * 100) + '%';
     }
+    $('#pauseBtn').textContent = paused ? '继续' : '暂停';
   }
+
+  $('#prevBtn').addEventListener('click', () => { prevSlide(); showControls(); });
+  $('#nextBtn').addEventListener('click', () => { nextSlide(); showControls(); });
+  $('#pauseBtn').addEventListener('click', () => { togglePause(); showControls(); });
+  $('#fsBtn').addEventListener('click', toggleImmersive);
+  $('#exitBtn').addEventListener('click', closeSlideshow);
+  slideshow.addEventListener('mousemove', showControls);
+  slideshow.addEventListener('click', (e) => {
+    if (e.target === slideImg || e.target === slideVideo || e.target.classList.contains('stage')) togglePause();
+  });
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement) {
+      immersive = false;
+      slideshow.classList.remove('immersive');
+      $('#fsBtn').textContent = '全屏';
+    }
+  });
 
   window.addEventListener('keydown', (e) => {
     const k = e.key;
     if (view === 'slideshow') {
+      showControls();
       if (k === 'ArrowRight' || k === 'MediaTrackNext') { e.preventDefault(); nextSlide(); }
       else if (k === 'ArrowLeft' || k === 'MediaTrackPrevious') { e.preventDefault(); prevSlide(); }
       else if (k === 'Enter' || k === ' ' || k === 'MediaPlayPause') { e.preventDefault(); togglePause(); }
+      else if (k === 'f' || k === 'F' || e.keyCode === 82) { e.preventDefault(); toggleImmersive(); }
       else if (k === 'Escape' || k === 'Backspace' || e.keyCode === 461 || k === 'GoBack') { e.preventDefault(); closeSlideshow(); }
       return;
     }
     if (view === 'dir') {
-      if (k === 'ArrowRight') { e.preventDefault(); setFocus(focusIdx + 1); }
-      else if (k === 'ArrowLeft') { e.preventDefault(); setFocus(focusIdx - 1); }
-      else if (k === 'Enter' || k === ' ') {
-        e.preventDefault();
-        if (focusables[focusIdx]) focusables[focusIdx].el.click();
-      } else if (k === 'Escape' || k === 'Backspace' || e.keyCode === 461 || k === 'GoBack') {
-        e.preventDefault(); backDir();
-      }
+      if (k === 'ArrowRight') { e.preventDefault(); moveHorizontal(1); }
+      else if (k === 'ArrowLeft') { e.preventDefault(); moveHorizontal(-1); }
+      else if (k === 'Enter' || k === ' ') { e.preventDefault(); activateFocus(); }
+      else if (k === 'Escape' || k === 'Backspace' || e.keyCode === 461 || k === 'GoBack') { e.preventDefault(); backDir(); }
       return;
     }
-    if (k === 'ArrowRight') { e.preventDefault(); setFocus(focusIdx + 1); }
-    else if (k === 'ArrowLeft') { e.preventDefault(); setFocus(focusIdx - 1); }
-    else if (k === 'ArrowDown') { e.preventDefault(); moveRow(1); }
-    else if (k === 'ArrowUp') { e.preventDefault(); moveRow(-1); }
-    else if (k === 'Enter' || k === ' ') {
-      e.preventDefault();
-      if (focusables[focusIdx]) focusables[focusIdx].el.click();
-    }
+    if (k === 'ArrowRight') { e.preventDefault(); moveHorizontal(1); }
+    else if (k === 'ArrowLeft') { e.preventDefault(); moveHorizontal(-1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); moveVertical(1); }
+    else if (k === 'ArrowUp') { e.preventDefault(); moveVertical(-1); }
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); activateFocus(); }
   });
 
   function updateClock() {

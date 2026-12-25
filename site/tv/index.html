@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TimeEcho TV</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+
+<!-- 启动加载进度 -->
+<div id="loading" class="loading">
+  <div class="loading-brand">TimeEcho <span>TV</span></div>
+  <div class="loading-track"><div id="loadingBar" class="loading-bar"></div></div>
+  <div id="loadingText" class="loading-text">正在加载相册数据…</div>
+</div>
+
+<!-- 首页 -->
+<div id="home" class="home hidden">
+  <header class="topbar">
+    <div class="brand">TimeEcho <span>TV</span></div>
+    <div id="stats" class="stats"></div>
+    <div id="clock" class="clock"></div>
+  </header>
+
+  <main class="content">
+    <section class="row" id="favRow">
+      <div class="row-head">
+        <h2>收藏夹</h2>
+        <span id="favSub" class="row-sub"></span>
+      </div>
+      <div class="cards" id="favCards"></div>
+    </section>
+
+    <section class="row" id="albumRow">
+      <div class="row-head">
+        <h2>相册</h2>
+        <span id="albumSub" class="row-sub"></span>
+      </div>
+      <div class="cards" id="albumCards"></div>
+    </section>
+  </main>
+
+  <footer class="hint">
+    <span>方向键选择</span><span>确认键进入幻灯片</span><span>返回键退出</span>
+  </footer>
+</div>
+
+<!-- 幻灯片 -->
+<div id="slideshow" class="slideshow hidden">
+  <div class="stage">
+    <img id="slideImg" alt="">
+    <video id="slideVideo" playsinline loop muted></video>
+  </div>
+  <div class="progress-track"><div id="slideProgress" class="progress-fill"></div></div>
+  <div id="slideInfo" class="slide-info">
+    <div class="slide-title" id="slideTitle"></div>
+    <div class="slide-meta" id="slideMeta"></div>
+  </div>
+  <div class="slide-hint">
+    <span>◀ ▶ 切换</span><span>确认 / 空格 暂停</span><span>返回 退出</span>
+  </div>
+</div>
+
+<script src="./app.js"></script>
+</body>
+</html>

@@ -695,7 +695,7 @@
       const q = search.value.trim().toLowerCase();
       filteredAlbums = (state.albums || []).slice(1)
         .filter((a) => a.name && (!q || a.name.toLowerCase().includes(q)))
-        .sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'}));
+        .sort(cmpAlbumNewest);
       grid.innerHTML = '';
       const create = document.createElement('button');
       create.type = 'button';
@@ -2969,6 +2969,17 @@
     mergeDiskAlbums();
   }
 
+  // 与电视端 /tv/ 保持一致：相册按名称开头的年份倒序，新的在前；无年份的排最后。
+  function cmpAlbumNewest(a, b) {
+    const na = a?.name || a || '', nb = b?.name || b || '';
+    const ma = String(na).match(/^(19|20)\d{2}/), mb = String(nb).match(/^(19|20)\d{2}/);
+    const ya = ma ? Number(ma[0]) : 0, yb = mb ? Number(mb[0]) : 0;
+    if (ya && yb) return yb - ya || nb.localeCompare(na, 'zh-CN');
+    if (ya) return -1;
+    if (yb) return 1;
+    return nb.localeCompare(na, 'zh-CN');
+  }
+
   function renderAlbumGrid() {
     counter.textContent = t("{0} albums", state.albums.length - 1);
     stage.innerHTML = '';
@@ -2984,7 +2995,7 @@
       create.addEventListener('click', openAlbumModal);
       grid.appendChild(create);
     }
-    for (const a of state.albums.slice(1)) {
+    for (const a of state.albums.slice(1).sort(cmpAlbumNewest)) {
       const card = document.createElement('div');
       card.className = 'album-card';
       const cover = coverURL(a.name, a.coverId);

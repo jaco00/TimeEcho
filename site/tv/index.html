@@ -36,9 +36,8 @@
       <div class="row-head">
         <h2>相册</h2>
         <span id="albumSub" class="row-sub"></span>
-        <span id="albumPageInfo" class="page-info"></span>
       </div>
-      <div class="album-grid" id="albumCards"></div>
+      <div class="cards scroll-cards" id="albumCards"></div>
     </section>
 
     <section class="row" id="dirRow">
@@ -51,7 +50,7 @@
   </main>
 
   <footer class="hint">
-    <span>方向键选择</span><span>确认键进入</span><span>相册左右键翻页</span><span>返回键退出</span>
+    <span>左右键 横向浏览</span><span>上下键 切换分类</span><span>确认键进入</span><span>返回键退出</span>
   </footer>
 </div>
 
@@ -67,7 +66,7 @@
     <div class="cards scroll-cards" id="dirViewCards"></div>
   </main>
   <footer class="hint">
-    <span>◀ ▶ 选择</span><span>确认键打开 / 播放</span><span>返回键上一级</span>
+    <span>左右键 选择</span><span>确认键打开 / 播放</span><span>返回键上一级</span>
   </footer>
 </div>
 
@@ -75,8 +74,9 @@
 <div id="slideshow" class="slideshow hidden">
   <div class="stage">
     <img id="slideImg" alt="">
-    <video id="slideVideo" playsinline loop muted></video>
+    <video id="slideVideo" playsinline muted preload="metadata"></video>
   </div>
+  <div id="videoTime" class="video-time"></div>
   <div class="progress-track"><div id="slideProgress" class="progress-fill"></div></div>
   <div id="slideInfo" class="slide-info">
     <div class="slide-title" id="slideTitle"></div>
@@ -89,8 +89,8 @@
     <button id="fsBtn" type="button">全屏</button>
     <button id="exitBtn" type="button">退出</button>
   </div>
-  <div class="slide-hint">
-    <span>◀ ▶ 切换</span><span>确认 / 空格 暂停</span><span>菜单键 / F 全屏</span><span>返回 退出</span>
+  <div id="slideHint" class="slide-hint">
+    <span>左右键 切换</span><span>确认 / 空格 暂停</span><span>菜单键 / F 全屏</span><span>返回 退出</span>
   </div>
 </div>
 

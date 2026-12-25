@@ -10,7 +10,7 @@
 
 <!-- 启动加载进度 -->
 <div id="loading" class="loading">
-  <div class="loading-brand">TimeEcho <span>TV</span></div>
+  <div class="loading-brand"><img src="./logo.png" alt="TimeEcho"><span class="tv-tag">TV</span></div>
   <div class="loading-track"><div id="loadingBar" class="loading-bar"></div></div>
   <div id="loadingText" class="loading-text">正在加载相册数据…</div>
 </div>
@@ -18,7 +18,7 @@
 <!-- 首页 -->
 <div id="home" class="home hidden">
   <header class="topbar">
-    <div class="brand">TimeEcho <span>TV</span></div>
+    <div class="brand"><img src="./logo.png" alt="TimeEcho"><span class="tv-tag">TV</span></div>
     <div id="stats" class="stats"></div>
     <div id="clock" class="clock"></div>
   </header>
@@ -39,10 +39,34 @@
       </div>
       <div class="cards" id="albumCards"></div>
     </section>
+
+    <section class="row" id="dirRow">
+      <div class="row-head">
+        <h2>目录浏览</h2>
+        <span id="dirSub" class="row-sub"></span>
+      </div>
+      <div class="cards" id="dirCards"></div>
+    </section>
   </main>
 
   <footer class="hint">
-    <span>方向键选择</span><span>确认键进入幻灯片</span><span>返回键退出</span>
+    <span>方向键选择</span><span>确认键进入</span><span>返回键退出</span>
+  </footer>
+</div>
+
+<!-- 目录浏览 -->
+<div id="dirView" class="dir-view hidden">
+  <header class="topbar">
+    <div class="brand"><img src="./logo.png" alt="TimeEcho"><span class="tv-tag">TV</span></div>
+    <div id="dirTitle" class="dir-title"></div>
+    <div id="dirCount" class="stats"></div>
+  </header>
+  <main class="dir-main">
+    <div class="row-head"><h2>目录浏览</h2><span id="dirPathText" class="row-sub"></span></div>
+    <div class="cards" id="dirViewCards"></div>
+  </main>
+  <footer class="hint">
+    <span>◀ ▶ 选择</span><span>确认键打开 / 播放</span><span>返回键上一级</span>
   </footer>
 </div>
 

@@ -34,7 +34,13 @@ class IndexConsistencyError(RuntimeError):
 
 
 def pack_record(r: dict) -> bytes:
-    lat, lon = r.get("gps") or (0.0, 0.0)
+    # 从 layout.bin 读回的记录用 lat/lon；新建/导入记录可能用 gps 元组。
+    # 两种都要认，否则任何增量删改都会把已有坐标清成 (0, 0)，地图全部落到非洲几内亚湾。
+    gps = r.get("gps")
+    if gps and len(gps) >= 2:
+        lat, lon = gps[0], gps[1]
+    else:
+        lat, lon = r.get("lat"), r.get("lon")
     return struct.pack(
         REC_FMT,
         int(r["id"]),
@@ -429,7 +435,7 @@ class IndexStore:
             rec = {k: r.get(k) for k in
                    ("id", "ts", "tw", "th", "albumId", "placeId", "camId",
                     "thumbId", "size", "flags")}
-            rec["gps"] = r.get("gps") or (0.0, 0.0)
+            rec["gps"] = r.get("gps") or (r.get("lat") or 0.0, r.get("lon") or 0.0)
             rec.setdefault("thumbId", i)
             recs.append(rec)
         recs = sort_records(recs)

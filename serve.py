@@ -2910,7 +2910,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                                and (here / "tags.json").is_file(),
             "depsReady": _classify_python(here)[1],
             "modelReady": _model_ready(here),
-            "version": "0.1.1",
+            "version": "0.1.2",
         }
         return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 

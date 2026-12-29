@@ -28,11 +28,11 @@
     <button class="tab" data-view="albums"><svg class="tab-ico"><use href="#i-albums"/></svg><span data-i18n="Albums">相册</span></button>
     <button class="tab" data-view="tags"><svg class="tab-ico"><use href="#i-tag"/></svg><span data-i18n="Tags">标签</span></button>
     <button class="tab" data-view="dirs"><svg class="tab-ico"><use href="#i-folder"/></svg><span data-i18n="Folders">文件夹</span></button>
-    <button class="tab disabled" data-view="private" id="privateTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-private"/></svg><span data-i18n="Private">隐藏照片</span></button>
-    <button class="tab disabled" data-view="trash" id="trashTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
-    <div class="group-title" data-i18n="Tools">工具</div>
-    <button class="tab" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
-    <button class="tab" data-view="compress" id="compressTab"><svg class="tab-ico"><use href="#i-compress"/></svg><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span></button>
+    <button class="tab disabled admin-only hidden" data-view="private" id="privateTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-private"/></svg><span data-i18n="Private">隐藏照片</span></button>
+    <button class="tab disabled admin-only hidden" data-view="trash" id="trashTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
+    <div class="group-title admin-only hidden" data-i18n="Tools">工具</div>
+    <button class="tab admin-only hidden" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
+    <button class="tab admin-only hidden" data-view="compress" id="compressTab"><svg class="tab-ico"><use href="#i-compress"/></svg><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span></button>
   </nav>
   <div class="side-foot">
     <div class="photo-count"><svg class="tab-ico"><use href="#i-image"/></svg><span class="counter" id="counter"></span></div>
@@ -50,7 +50,7 @@
       <span class="status-dot" aria-hidden="true"></span>
       <span class="status-text">
         <span class="status-name">TimeEcho</span>
-        <span class="status-ver">Ver 0.1.1</span>
+        <span class="status-ver">Ver 0.1.2</span>
       </span>
     </div>
   </div>
@@ -792,6 +792,6 @@
 <script src="vendor/maplibre-gl.js?v=20261219o"></script>
 <script src="vendor/pmtiles.js?v=20261219o"></script>
 <script src="i18n.js?v=20261229i"></script>
-<script src="app.js?v=20261229q"></script>
+<script src="app.js?v=20261229r"></script>
 </body>
 </html>

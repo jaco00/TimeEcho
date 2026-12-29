@@ -482,9 +482,11 @@
     btn.textContent = (state.admin ? '🔓 ' : '🔒 ') + t("Admin");
     btn.title = state.admin ? t("Exit Admin Mode") : t("Admin Mode - password required");
     btn.setAttribute('aria-pressed', state.admin ? 'true' : 'false');
+    // 管理专属入口（隐藏照片、回收站、工具分组及两个工具）：未登录完全隐藏，登录后显示
+    document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !state.admin));
   }
 
-  // 回收站常驻显示：未登录时置灰并提示需要管理密码，登录后恢复可点。
+  // 回收站入口未登录隐藏（见 .admin-only）；登录态下保持可点。
   function syncTrashTab() {
     const tab = $('#trashTab');
     tab.classList.toggle('disabled', !state.admin);
@@ -493,7 +495,7 @@
       : (state.adminEnabled ? t("Admin password required") : t("Set an admin password first"));
   }
 
-  // 隐藏照片入口同样常驻显示，未登录置灰；管理权限是必选项。
+  // 隐藏照片入口同样在未登录时隐藏；管理权限是必选项。
   function syncPrivateTab() {
     const tab = $('#privateTab');
     tab.classList.toggle('disabled', !state.admin);
@@ -510,7 +512,7 @@
     if (!state.admin) {
       clearSelection();
       selBar.classList.add('hidden');
-      if (state.view === 'trash' || state.view === 'private') switchView('timeline');
+      if (['trash', 'private', 'import', 'compress'].includes(state.view)) switchView('timeline');
       else syncAlbumStats();
     } else {
       selBar.classList.remove('hidden');
@@ -690,7 +692,7 @@
     clearSelection();
     selBar.classList.add('hidden');
     syncLbTrash();
-    if (state.view === 'trash' || state.view === 'private') switchView('timeline');
+    if (['trash', 'private', 'import', 'compress'].includes(state.view)) switchView('timeline');
     else { syncAlbumStats(); render(); }
     renderImportNotice();
   }

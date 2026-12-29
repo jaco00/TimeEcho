@@ -129,6 +129,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import te_metadata as tmd  # noqa: E402  转码产物的 TimeEcho 标记（图片 XMP / 视频 metadata）
 DEFAULT_BIN = Path(r"D:\media-transcode-main\bin")
 DEFAULT_LIST_NAME = "selected_list.txt"
 LOG_DIR = HERE / "logs"
@@ -729,8 +732,27 @@ def recycle_or_delete(path: Path, recycle: bool) -> None:
         raise OSError("文件仍然存在，删除未生效")
 
 
-def detect_encoder() -> str:
-    """自动检测显卡，尽量给一个能用的编码器；失败一律回退 cpu。"""
+def detect_encoder(ffmpeg_exe: str = "") -> str:
+    """自动检测并实测硬件编码器，挑当前机器上真正可用的最快编码器。
+
+    无独显但有 Intel 核显时 hevc_qsv 仍远快于 libx265 CPU；但仅凭显卡名称
+    不够（驱动/ffmpeg 可能不支持），所以用 2 帧 lavfi 实测一次，失败才回退 cpu。
+    """
+    codec = {"qsv": "hevc_qsv", "nvenc": "hevc_nvenc", "vcn": "hevc_amf"}
+
+    def probe(enc: str) -> bool:
+        exe = ffmpeg_exe or "ffmpeg"
+        try:
+            rc, _, _ = spawn([
+                exe, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x240:r=10:d=0.2",
+                "-frames:v", "2", "-c:v", codec[enc], "-f", "null", "-",
+            ])
+            return rc == 0
+        except Exception:
+            return False
+
+    candidates: list[str] = []
     if os.name == "nt":
         try:
             rc, out, _ = spawn([
@@ -739,11 +761,17 @@ def detect_encoder() -> str:
                 "| Select-Object -ExpandProperty Name) -join \"`n\"",
             ])
             names = out.lower()
-            for kw, enc in (("nvidia", "nvenc"), ("amd", "vcn"), ("intel", "qsv")):
+            for kw, enc in (("nvidia", "nvenc"), ("intel", "qsv"), ("amd", "vcn")):
                 if kw in names:
-                    return enc
+                    candidates.append(enc)
         except Exception:
             pass
+    for enc in ("nvenc", "qsv", "vcn"):
+        if enc not in candidates:
+            candidates.append(enc)
+    for enc in candidates:
+        if probe(enc):
+            return enc
     return "cpu"
 
 
@@ -820,10 +848,15 @@ class Config:
         # 必须在 _build_map() 之前初始化。
         self.param_overrides: Dict[str, Dict[str, Dict[str, str]]] = {}
 
-        enc = encoder if encoder in ENCODERS else detect_encoder()
+        self.auto_encoder = encoder not in ENCODERS
+        enc = detect_encoder(self.resolve_exe("ffmpeg") or "") if self.auto_encoder else encoder
         self.encoder = enc
         self.command_map, self.image_exts, self.video_exts = self._build_map(enc)
         self.checkers = self._build_checkers()
+        # 自动探测选出的编码器统一用 medium 速度（各编码器 speed_map.normal），
+        # 不沿用 qsv 模板的 slower；手动指定编码器仍按 tools.json 模板默认值。
+        if self.auto_encoder:
+            apply_speed_override(self, "normal")
 
     def set_param_overrides(self, ov) -> None:
         """应用 zip 交互里的临时参数并重算命令表（不写 tools.json）。"""
@@ -991,6 +1024,7 @@ class Config:
         sv = self.speed_value("cpu")
         if sv:
             argv = replace_speed_arg(argv, *sv)
+        argv = add_video_metadata(argv, t, video_profile(self, "cpu"))
         return Cmd(tool="ffmpeg(cpu)", argv=[exe] + argv)
 
     def _build_checkers(self) -> List[Checker]:
@@ -1182,6 +1216,33 @@ def with_stats_period(argv: List[str], exe: str) -> List[str]:
     return out
 
 
+def image_profile(cfg: Config, tool_name: str) -> str:
+    """图片产物标记：avif-q<quality>。"""
+    try:
+        _, vals = cfg.template_for(tool_name, "default")
+        q = vals.get("QUALITY") or vals.get("Q") or "auto"
+        return f"avif-q{q}"
+    except Exception:  # noqa: BLE001
+        return "avif-q?"
+
+
+def video_profile(cfg: Config, encoder: str) -> str:
+    """视频产物标记：hevc-<encoder>-<quality>，如 hevc-qsv-21。"""
+    mode = encoder if encoder in ENCODERS else "cpu"
+    try:
+        _, vals = cfg.template_for("ffmpeg", mode)
+        q = next((vals[k] for k in ("QUALITY", "CRF", "QP", "CQ") if k in vals), "auto")
+        return f"hevc-{mode}-{q}"
+    except Exception:  # noqa: BLE001
+        return f"hevc-{mode}"
+
+
+def add_video_metadata(argv: List[str], t: Task, profile: str) -> List[str]:
+    """把 TimeEcho:* 自定义 metadata 插到 ffmpeg 输出文件名之前。"""
+    args = tmd.video_metadata_args(profile, t.ext.lstrip(".").upper(), t.size)
+    return list(argv[:-1]) + args + list(argv[-1:])
+
+
 def cmds_for(t: Task, cfg: Config) -> List[Cmd]:
     """按当前 command_map 生成任务的执行命令（$IN$ / $OUT$ 已代入）。
     单独抽出来，是因为 zip 里临时改过模板参数后要能原地刷新已扫描的任务。"""
@@ -1192,6 +1253,7 @@ def cmds_for(t: Task, cfg: Config) -> List[Cmd]:
                 for a in c.argv]
         if t.kind == KIND_VIDEO:
             argv = with_stats_period(argv, c.exe)
+            argv = add_video_metadata(argv, t, video_profile(cfg, cfg.encoder))
         tool = c.name
         if t.kind == KIND_VIDEO:
             codec = next((argv[i + 1] for i in range(len(argv) - 1)
@@ -1286,8 +1348,20 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
         ckind = compressed_kind(p.name, cfg.image_ext, video_suffixes)
         skip_video = (not ckind and is_skip_video(
             p.name, cfg.skip_markers, SKIP_VIDEO_CONTAINERS))
-        if ckind or skip_video:
-            kind = ckind or KIND_VIDEO
+        # 格式可显示（浏览器能直接打开）且带 TimeEcho:Transcoded=true 的产物，
+        # 即使后缀不是 .avif/.venc.mp4，也不再重复转码。
+        marker_ok = False
+        hint = ""
+        if not ckind and not skip_video:
+            if ext in tmd.DISPLAY_IMAGE_EXT:
+                hint = "image"
+            elif ext in tmd.DISPLAY_VIDEO_EXT:
+                hint = "video"
+            if hint:
+                probe = cfg.resolve_exe("ffprobe") if hint == "video" else ""
+                marker_ok = tmd.is_transcoded_displayable(p, hint, probe)
+        if ckind or skip_video or marker_ok:
+            kind = ckind or (KIND_VIDEO if hint == "video" else KIND_IMAGE if marker_ok else KIND_VIDEO)
             if ext_filter and ext not in ext_filter:
                 continue
             if mode == KIND_IMAGE and kind != KIND_IMAGE:
@@ -1505,6 +1579,15 @@ def run_task(t: Task, opts: argparse.Namespace) -> Result:
                     alt = t.dst.with_name(f"conflict_{stamp}_{t.dst.name}")
                     os.replace(t.tmp, alt)
                     note = f"目标被占用，已另存为 {alt.name}"
+                # 图片 XMP 标记：纯盒子注入，像素不变，失败不影响转码结果。
+                if (t.kind == KIND_IMAGE and cfg is not None
+                        and t.dst.suffix.lower() == cfg.image_ext):
+                    try:
+                        tmd.stamp_avif_xmp(
+                            t.dst, image_profile(cfg, cmd.tool),
+                            t.ext.lstrip(".").upper(), t.size)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return Result(task=t, ok=True, tool=cmd.tool, new_size=new_size,
                               elapsed=time.time() - start, note=note)
             last_error += f"[{cmd.tool}] exit={rc}\n{tail(output)}\n"
@@ -2179,7 +2262,7 @@ def execute(tasks: List[Task], cfg: Config, opts: argparse.Namespace) -> List[Re
     if progress:
         progress.start(total, len(images), len(videos),
                        str(opts.src), str(opts.dst or opts.src),
-                       getattr(opts, "encoder", "auto"))
+                       getattr(cfg, "encoder", "auto"))
     if live and os.name == "nt" and sys.stdout.isatty() and not opts.force_ui:
         if not enable_vt():
             # 老控制台不支持 VT 光标控制会疯狂闪烁，直接退回逐行输出
@@ -3564,7 +3647,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     # 编码速度档：先记下档位，待所有参数覆盖完成后再映射到命令表（仅本次运行生效）。
-    cfg.speed_override = getattr(opts, "video_speed", None) or ""
+    # auto 默认 normal(medium)，显式 --video-speed 优先。
+    cfg.speed_override = getattr(opts, "video_speed", None) or (
+        "normal" if cfg.auto_encoder else "")
 
     # 网页调用可覆盖质量：变量名从 tools.json 的 template_parameters 里取，
     # 这里只改本次运行的命令表，绝不写回配置文件。

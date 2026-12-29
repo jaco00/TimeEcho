@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261218a">
 <link rel="alternate icon" type="image/png" href="favicon-32.png?v=20261218a">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=20261218a">
-<link rel="stylesheet" href="style.css?v=20261224b">
+<link rel="stylesheet" href="style.css?v=20261229g">
 <link rel="stylesheet" href="vendor/maplibre-gl.css?v=20261219o">
 <script>try{if(localStorage.getItem('pa_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
 </head>
@@ -28,6 +28,7 @@
     <button class="tab" data-view="albums"><svg class="tab-ico"><use href="#i-albums"/></svg><span data-i18n="Albums">相册</span></button>
     <button class="tab" data-view="tags"><svg class="tab-ico"><use href="#i-tag"/></svg><span data-i18n="Tags">标签</span></button>
     <button class="tab" data-view="dirs"><svg class="tab-ico"><use href="#i-folder"/></svg><span data-i18n="Folders">文件夹</span></button>
+    <button class="tab disabled" data-view="private" id="privateTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-private"/></svg><span data-i18n="Private">隐藏照片</span></button>
     <button class="tab disabled" data-view="trash" id="trashTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
     <div class="group-title" data-i18n="Tools">工具</div>
     <button class="tab" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
@@ -49,7 +50,7 @@
       <span class="status-dot" aria-hidden="true"></span>
       <span class="status-text">
         <span class="status-name">TimeEcho</span>
-        <span class="status-ver">Ver 0.0.1</span>
+        <span class="status-ver">Ver 0.1.1</span>
       </span>
     </div>
   </div>
@@ -85,14 +86,30 @@
       <svg aria-hidden="true"><use href="#i-more"/></svg>
     </button>
     <div class="more-menu hidden" id="albumMoreMenu" role="menu">
+      <button type="button" class="more-item hidden" id="uploadBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-upload"/></svg>
+        <span data-i18n="Upload photos">上传照片</span>
+      </button>
       <button type="button" class="more-item" id="albumBackBtn" role="menuitem">
         <svg aria-hidden="true"><use href="#i-albums"/></svg>
         <span data-i18n="Back to albums">返回相册</span>
+      </button>
+      <button type="button" class="more-item" id="albumSelectAllBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-check"/></svg>
+        <span data-i18n="Select all photos in album">全选本相册照片</span>
+      </button>
+      <button type="button" class="more-item hidden" id="dirSelectAllBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-check"/></svg>
+        <span data-i18n="Select all photos in folder">全选本目录照片</span>
       </button>
       <div class="more-sep" id="albumMoreSep"></div>
       <button type="button" class="more-item danger" id="delAlbumBtn" role="menuitem">
         <svg aria-hidden="true"><use href="#i-trash"/></svg>
         <span data-i18n="Delete album">删除相册</span>
+      </button>
+      <button type="button" class="more-item danger hidden" id="delDirBtn" role="menuitem">
+        <svg aria-hidden="true"><use href="#i-trash"/></svg>
+        <span data-i18n="Delete folder">删除此目录</span>
       </button>
       <button type="button" class="more-item danger hidden" id="emptyTrashBtn" role="menuitem">
         <svg aria-hidden="true"><use href="#i-forever"/></svg>
@@ -107,13 +124,64 @@
   <div class="modal-backdrop"></div>
   <div class="modal-card">
     <h3 id="adminModalTitle" data-i18n="Admin Mode">管理模式</h3>
-    <p id="adminModalDesc" data-i18n="Enter the admin password to select photos, download in bulk, or move them to trash.">输入管理员密码后可选中照片、批量下载或移入回收站。</p>
+    <p id="adminModalDesc" data-i18n="Enter the admin password to manage private photos, select photos, download in bulk, or move them to trash.">输入管理员密码后可管理隐藏照片、选中照片、批量下载或移入回收站。</p>
     <input id="adminPwd" type="password" data-i18n="Admin Password" data-i18n-ph="Admin Password" placeholder="管理员密码" autocomplete="current-password">
     <div class="modal-msg" id="adminMsg"></div>
     <div class="modal-actions">
       <button type="button" class="ghost" id="adminCancel" data-i18n="Cancel">取消</button>
       <button type="button" class="primary" id="adminSubmit" data-i18n="Enter Admin Mode">进入管理模式</button>
     </div>
+  </div>
+</div>
+
+<!-- 上传方式选择 -->
+<div id="uploadModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card">
+    <h3 data-i18n="Upload photos">上传照片</h3>
+    <p id="uploadTargetHint" data-i18n="Uploaded to the current album or folder">上传至当前相册或目录</p>
+    <p class="imp-hint" data-i18n="HEIC and other photos are converted to AVIF; MP4, MKV and other videos to HEVC MP4 using the fastest available hardware encoder (Intel QSV when available). Folder structure is preserved and temporary uploads are cleaned up automatically.">HEIC 等图片自动转为 AVIF；MP4、MKV 等视频用当前最快硬件编码器（Intel QSV）转为 HEVC MP4；文件夹结构原样保留，完成后自动清理暂存文件。</p>
+    <div class="modal-actions" style="flex-wrap:wrap">
+      <button type="button" class="ghost" id="uploadCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="ghost" id="uploadPickFiles" data-i18n="Select files">选择文件</button>
+      <button type="button" class="primary" id="uploadPickFolder" data-i18n="Select folder">选择文件夹</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="uploadFiles" class="hidden" multiple accept=".jpg,.jpeg,.jpe,.jfif,.png,.heic,.heif,.hif,.webp,.avif,.bmp,.tif,.tiff,.jxl,.jp2,.j2k,.jpx,.jpc,.jpm,.jpt,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.mp4,.mov,.m4v,.webm,.wmv,.avi,.mkv,image/*,video/*">
+<input type="file" id="uploadFolder" class="hidden" webkitdirectory directory multiple>
+
+<!-- 右下角紧凑上传进度 -->
+<div id="uploadHud" class="upload-hud hidden" role="status" aria-live="polite">
+  <div class="upload-hud-ring" id="uploadHudRing">
+    <svg viewBox="0 0 96 96" aria-hidden="true">
+      <circle class="uh-track" cx="48" cy="48" r="38"/>
+      <circle class="uh-arc" id="uploadHudArc" cx="48" cy="48" r="38"
+              stroke-dasharray="238.76" stroke-dashoffset="238.76" transform="rotate(-90 48 48)"/>
+      <circle class="uh-live-arc hidden" id="uploadHudLiveArc" cx="48" cy="48" r="44.5"
+              stroke-dasharray="279.60" stroke-dashoffset="279.60" transform="rotate(-90 48 48)"/>
+    </svg>
+    <div class="upload-hud-center">
+      <span class="uh-label" data-i18n="Total progress">总进度</span>
+      <strong class="uh-stage-num" id="uploadHudStageNum">1/4</strong>
+      <span class="uh-stage-name" id="uploadHudStageName" data-i18n="Transcode">转码</span>
+    </div>
+  </div>
+  <span class="upload-hud-count" id="uploadHudCount">0/0 张</span>
+  <div class="uh-bar hidden" id="uploadHudBar"><span id="uploadHudBarFill"></span></div>
+  <button type="button" class="upload-hud-close" id="uploadHudClose" data-i18n-title="Close" title="关闭">×</button>
+  <div class="upload-hud-detail hidden" id="uploadHudDetail">
+    <div class="uh-row" data-st="0"><span class="uh-mark">✓</span><span data-i18n="Upload files">上传文件</span><em id="uhN0"></em></div>
+    <div class="uh-row" data-st="1"><span class="uh-mark">✓</span><span data-i18n="Transcode">转码</span><em id="uhN1"></em></div>
+    <div class="uh-live hidden" id="uploadHudLive">
+      <div class="uh-live-top"><span id="uploadHudLiveName"></span><em id="uploadHudLivePct"></em></div>
+      <div class="uh-live-bar"><span id="uploadHudLiveFill"></span></div>
+    </div>
+    <div class="uh-row" data-st="2"><span class="uh-mark">✓</span><span data-i18n="Thumbnails">缩略图</span><em id="uhN2"></em></div>
+    <div class="uh-row" data-st="3"><span class="uh-mark">✓</span><span data-i18n="Generate tags">生成tag</span><em id="uhN3"></em></div>
+    <div class="uh-row" data-st="4"><span class="uh-mark">✓</span><span data-i18n="Write index">写入索引</span><em id="uhN4"></em></div>
+    <div class="uh-foot" id="uploadHudFoot"></div>
   </div>
 </div>
 
@@ -170,6 +238,24 @@
   </div>
 </div>
 
+<!-- 新建目录：目录页首格「+ 创建目录」弹窗 -->
+<div id="dirCreateModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dirCreateTitle">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card album-modal-card">
+    <div class="album-modal-head">
+      <span class="album-modal-ico"><svg><use href="#i-folder"/></svg></span>
+      <h3 id="dirCreateTitle" data-i18n="Create folder">创建目录</h3>
+    </div>
+    <p id="dirCreateDesc" data-i18n="Create a folder at the photo root. Empty folders are visible immediately.">将在当前目录下新建子目录，空目录会立即显示。</p>
+    <input id="dirCreateName" type="text" maxlength="80" data-i18n-ph="Folder name" placeholder="目录名称" autocomplete="off" spellcheck="false">
+    <div class="modal-msg" id="dirCreateMsg"></div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" id="dirCreateCancel" data-i18n="Cancel">取消</button>
+      <button type="button" class="primary" id="dirCreateSubmit" data-i18n="Create">创建</button>
+    </div>
+  </div>
+</div>
+
 <!-- 添加到已有相册：选中照片后挑选目标相册，也可直接新建相册 -->
 <div id="albumPickModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="albumPickTitle">
   <div class="modal-backdrop"></div>
@@ -194,6 +280,8 @@
   <span class="sel-count" id="selCount" data-i18n="Selected 0">已选 0 张</span>
   <span class="sel-size" id="selSize"></span>
   <button type="button" id="selAlbum"><svg class="sel-ico"><use href="#i-albums"/></svg><span data-i18n="Add to album">添加到相册</span></button>
+  <button type="button" id="selPrivate" class="hidden"><svg class="sel-ico"><use href="#i-private"/></svg><span data-i18n="Hide">隐藏</span></button>
+  <button type="button" id="selUnprivate" class="hidden"><svg class="sel-ico"><use href="#i-unprivate"/></svg><span data-i18n="Unhide">取消隐藏</span></button>
   <button type="button" id="selCover" class="hidden"><svg class="sel-ico"><use href="#i-image"/></svg><span data-i18n="Set as Album Cover">设为相册封面</span></button>
   <button type="button" id="selDownload"><svg class="sel-ico"><use href="#i-download"/></svg><span data-i18n="Download as ZIP">打包下载</span></button>
   <button type="button" id="selRecycle" class="danger"><svg class="sel-ico"><use href="#i-trash"/></svg><span data-i18n="Move to Trash">移入回收站</span></button>
@@ -252,7 +340,7 @@
         </label>
       </div>
       <div class="imp-checks" id="impIndexChecks">
-        <label><input type="checkbox" id="impRegen"> <span data-i18n="Force refresh thumbnails">强制刷新缩略图</span></label>
+        <label data-i18n-title="Full Rebuild reuses existing thumbnails by default; check this only to regenerate all of them" title="完整重建默认复用已有缩略图；勾选此项才会全部重新生成"><input type="checkbox" id="impRegen"> <span data-i18n="Force refresh thumbnails">强制刷新缩略图</span></label>
         <label><input type="checkbox" id="impExif"> <span data-i18n="Re-parse EXIF">重新解析 EXIF</span></label>
       </div>
       <div class="imp-hint" id="impClassifyHint" hidden><span data-i18n="Classify with existing thumbnails for multi-label tagging; one image can match several tags. Results are written per tag into the album's">用已有缩略图做多标签分类；每张图可同时命中多类。结果按标签写入相册目录的</span> <code>.albumdata/ai-classify/lists/*.list</code><span data-i18n=". Stopping and resuming continues from the completed list. CPU threads default to half the core count and range from 1 to all cores; higher is faster but uses more CPU.">。停止后再开可按已完成清单续跑。CPU 线程默认取核心数的一半，可调 1 到全部核心，越大越快但占用越高。</span></div>
@@ -368,8 +456,8 @@
       </div>
       <div class="imp-row">
         <label class="imp-field">
-          <span data-i18n="Image Threads (1-16)">图片并发线程（1–16）</span>
-          <input id="cmpWorkers" type="number" min="1" max="16" value="8">
+          <span data-i18n="Image Threads (Half of CPU Cores)">图片并发线程（默认 CPU 一半，可调高）</span>
+          <input id="cmpWorkers" type="number" min="1" max="64" value="10">
         </label>
         <label class="imp-field">
           <span data-i18n="Video Concurrency">视频并发</span>
@@ -524,6 +612,13 @@
   </div>
 </section>
 
+<!-- 相册内面包屑：点「相册」回到相册列表 -->
+<nav id="albumCrumb" class="album-crumb hidden" aria-label="相册导航">
+  <button type="button" id="albumCrumbBack" data-i18n="Albums">相册</button>
+  <svg aria-hidden="true"><use href="#i-chevron-right"/></svg>
+  <strong id="albumCrumbName"></strong>
+  <span id="albumCrumbCount"></span>
+</nav>
 <section id="dirPanel" class="dir-panel hidden">
   <nav id="dirCrumb" class="dir-crumb" data-i18n="Folder path" data-i18n-aria="Folder path" aria-label="目录路径"></nav>
   <div id="dirHead" class="dir-head">
@@ -586,6 +681,8 @@
   <symbol id="i-tag-pano" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M2 15l5-4 4 3 4-4 7 6"/></symbol>
   <symbol id="i-tag-old" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="12" height="10" rx="1"/><circle cx="9.5" cy="10" r="1.5"/><path d="M7 16l4-4 3 3 2-2 2 3"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+  <symbol id="i-private" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-unprivate" viewBox="0 0 24 24"><path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></symbol>
   <symbol id="i-forever" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M9.8 11l4.4 4.4M14.2 11l-4.4 4.4"/></symbol>
   <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4.5 11a7.5 7.5 0 1 1 2.2 5.3"/><path d="M4 5v6h6"/></symbol>
   <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M14 8l4 4-4 4M18 12H9"/></symbol>
@@ -595,6 +692,7 @@
   <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 00-5 5L4 17l3 3 5.5-5.5a4 4 0 005-5l-2.5 2.5-2.5-2.5z"/></symbol>
   <symbol id="i-compress" viewBox="0 0 24 24"><path d="M4 5h16M4 19h16M9 9l3-3 3 3M12 6v12M9 15l3 3 3-3"/></symbol>
   <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.5 8.5 0 019.8 4 8.5 8.5 0 1020 14.2z"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v11M7.5 10.5L12 15l4.5-4.5M4 19h16"/></symbol>
@@ -619,6 +717,7 @@
       <button id="lbZoom" class="lb-ico" data-i18n="Zoom to fill" data-i18n-title="Zoom to fill" title="放大到最大" data-i18n-aria="Zoom to fill" aria-label="放大到最大"><svg class="zoom-in" aria-hidden="true"><use href="#i-zoom-in"/></svg><svg class="zoom-out" aria-hidden="true"><use href="#i-zoom-out"/></svg></button>
       <a id="lbDownload" class="lb-ico" href="#" download data-i18n="Download original" data-i18n-title="Download original" title="下载原图" data-i18n-aria="Download original" aria-label="下载原图"><svg aria-hidden="true"><use href="#i-download"/></svg></a>
       <button id="lbFav" class="lb-fav" data-i18n="Favorite" data-i18n-title="Favorite" title="收藏" data-i18n-aria="Favorite" aria-label="收藏"><svg aria-hidden="true"><use href="#i-heart"/></svg></button>
+      <button id="lbPrivate" class="lb-ico hidden" data-i18n="Hide" data-i18n-title="Hide" title="隐藏" data-i18n-aria="Hide" aria-label="隐藏"><svg aria-hidden="true"><use href="#i-private"/></svg></button>
       <button id="lbTrash" class="lb-ico hidden" data-i18n="Move to trash" data-i18n-title="Move to trash" title="移入回收站" data-i18n-aria="Move to trash" aria-label="移入回收站"><svg aria-hidden="true"><use href="#i-trash"/></svg></button>
       <button id="lbClose" class="lb-ico" data-i18n="Close (Esc)" data-i18n-title="Close (Esc)" title="关闭 (Esc)" data-i18n-aria="Close (Esc)" aria-label="关闭 (Esc)"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
     </span>
@@ -692,7 +791,7 @@
 
 <script src="vendor/maplibre-gl.js?v=20261219o"></script>
 <script src="vendor/pmtiles.js?v=20261219o"></script>
-<script src="i18n.js?v=20261224b"></script>
-<script src="app.js?v=20261224b"></script>
+<script src="i18n.js?v=20261229i"></script>
+<script src="app.js?v=20261229q"></script>
 </body>
 </html>

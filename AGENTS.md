@@ -59,7 +59,7 @@ python gen_album.py --regen-thumbs          # 强制重生成缩略图
 python gen_album.py --force                 # 全量重建
 python initalbum.py                         # 初始化相册目录 + 写配置 + 设置管理密码（唯一推荐入口）
 python gen_album.py --set-pwd               # 旧版兼容入口，不建议再用
-python gen_album.py --purge-recycle         # 彻底删除回收站记录里的文件
+python gen_album.py --purge-recycle         # 把相册回收站里的条目移入系统回收站
 python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 ```
 
@@ -72,6 +72,8 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 要点速记：`layout.bin` 定长 40 字节/条、小端序、按 `ts` 倒序、schema v3（`thumbId` 为 u32），前端唯一加载它。`albums.json` 的封面默认 = 相册里 `ts` 最新的一张，若持久化文件 `cover.json` 有手动指定则被覆盖（见 ARCHITECTURE §6.4）。
 
 **任何二进制字段或池索引的改动，必须同时改** `gen_album.py` 的打包/解包、`site/app.js` 的解析、`schema.json`、`ARCHITECTURE.md` §2 四处，保证唯一真相同步。
+
+**转码产物防重复标记（见 `te_metadata.py`）**：图片转码后由纯 Python ISOBMFF 盒子注入 XMP（不重编码像素），视频转码时由 ffmpeg `-metadata` 写容器标签，均为 `TimeEcho:Transcoded=true`、`TimeEcho:Profile`（图片 `avif-q85`、视频 `hevc-qsv-21` 等）、`TimeEcho:Version=1`、`TimeEcho:SourceFormat`、`TimeEcho:SourceSize`。批量转码与网页上传只要遇到「浏览器可显示格式 + `TimeEcho:Transcoded=true`」就原样保留/复制，不再转码；不要为此引入 exiftool 等外部依赖。
 
 ---
 
@@ -116,7 +118,7 @@ python gen_album.py --keep-recycle          # 跳过删除提示，保留记录
 - 原图默认**只读**访问；生成期不改动原图内容、不写 EXIF、不往原图目录根塞中间文件（派生数据在 `.cache/`、持久化数据在 `.albumdata/`，都是源目录下的专用子目录）。
 - 只有用户明确授权，才能移动/删除照片；软删除与彻底删除的范围和后果要说清楚。
 - 不上传照片到任何外部服务；地名反查走本地 GeoNames。
-- 回收站无"清空"入口；彻底删除 = 用户同步 `delete.json` 后在 Windows 跑 `gen_album.py --purge-recycle`，逐项列出、确认后删两处（相册原位置 + `.albumdata/recyclebin`）。
+- 网页管理态可「清空回收站」；命令行 `gen_album.py --purge-recycle`（或交互答 `y`）是把 `.albumdata/recyclebin` 中记录在案的条目**移入系统回收站**（Windows 可恢复），不直接 unlink、不触碰相册原图目录；只有全部关联产物移入成功才从 `delete.json` 移除对应记录。
 
 ---
 

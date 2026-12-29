@@ -13,7 +13,7 @@
   //    /TimeEcho/ 等任意子目录，tv 放在其下任意层级都能找到数据）
   function candidateSources() {
     const list = [
-      { name: 'serve', data: '/data/', thumb: '/thumb/', photo: '/photos/', favApi: '/api/favorites', albumsApi: '/api/albums' },
+      { name: 'serve', data: '/data/', thumb: '/thumb/', photo: '/photos/', favApi: '/api/favorites', albumsApi: '/api/albums', privateApi: '/api/private' },
     ];
     let dir = location.pathname.replace(/[^/]*$/, '');
     for (let depth = 0; depth < 6 && dir; depth++) {
@@ -23,6 +23,7 @@
         thumb: dir + '.cache/thumbnail/',
         photo: dir,
         favFile: dir + '.albumdata/favorites.txt',
+        privateFile: dir + '.albumdata/private.txt',
       });
       const parent = dir.replace(/[^/]+\/$/, '');
       if (parent === dir) break;
@@ -48,7 +49,7 @@
   let src = null;
   let items = [], byId = new Map(), relToId = new Map();
   let strings = { paths: [], names: [], thumbs: [], places: [], cameras: [], geoPlaces: [], liveVideos: [], durations: [], thumb_version: '' };
-  let deleted = new Set(), covers = {}, moves = {};
+  let deleted = new Set(), privates = new Set(), deletedDirs = [], covers = {}, moves = {}, albumCreated = {};
   let dirMap = new Map(), dirStack = [];
   let view = 'home';                 // home | dir | slideshow
   let focusables = [], homeFocusables = [], focusIdx = 0;
@@ -69,12 +70,23 @@
     if (!p) return '';
     return src.photo + p.split('/').map(encodeURIComponent).join('/');
   }
+  function canonicalRel(rel) {
+    let cur = String(rel || '').replace(/\\/g, '/');
+    for (let i = 0; i < 12; i++) {
+      const next = moves[cur];
+      if (!next || next === cur) break;
+      cur = String(next).replace(/\\/g, '/');
+    }
+    return cur;
+  }
   function isHidden(rel) {
-    return deleted.has(rel.replace(/\\/g, '/'));
+    const cur = canonicalRel(rel);
+    return deleted.has(cur) || privates.has(cur) || deletedDirs.some(p => cur.startsWith(p));
   }
   function prettyName(name) {
+    // 地名本地化只在中文模式生效；英文模式保留原始目录名分段
     return name.split(/[._]+/).filter(Boolean)
-      .map(p => GEO[p.toLowerCase()] || p)
+      .map(p => (I18N.lang === 'zh' && GEO[p.toLowerCase()]) || p)
       .join(' · ');
   }
   function yearOf(s) {
@@ -83,6 +95,10 @@
   }
   // 新的在前面：带年份的按年份倒序，其余排在后面
   function cmpNewest(a, b) {
+    const ca = Number(albumCreated[a] || 0), cb = Number(albumCreated[b] || 0);
+    if (ca && cb) return cb - ca || b.localeCompare(a, 'zh-CN');
+    if (ca) return -1;
+    if (cb) return 1;
     const ya = yearOf(a), yb = yearOf(b);
     if (ya && yb) return yb - ya || b.localeCompare(a, 'zh-CN');
     if (ya) return -1;
@@ -178,30 +194,47 @@
   }
 
   async function load() {
-    progress(8, '正在连接相册数据…');
+    progress(8, t('Connecting to album data...'));
     src = await detectSource();
 
-    progress(20, '正在加载索引…');
-    const [str, bin, albs, del, cov, albApi] = await Promise.all([
+    progress(20, t('Loading index...'));
+    const [str, bin, albs, del, cov, albApi, privateApi] = await Promise.all([
       getJSON(src.data + 'strings.json?t=' + Date.now()),
       fetch(src.data + 'layout.bin?t=' + Date.now(), { cache: 'no-store' }).then(r => r.ok ? r.arrayBuffer() : new ArrayBuffer(0)),
       getJSON(src.data + 'albums.json?t=' + Date.now()),
       getJSON(src.data + 'delete.json?t=' + Date.now()),
       getJSON(src.data + 'cover.json?t=' + Date.now()),
       src.albumsApi ? getJSON(src.albumsApi) : Promise.resolve(null),
+      src.privateApi ? getJSON(src.privateApi) : Promise.resolve(null),
     ]);
-    progress(55, '正在解析照片…');
+    progress(55, t('Parsing photos...'));
 
     if (!str || !bin.byteLength) {
-      loadingText.textContent = '未找到相册数据（layout.bin / strings.json）：请确认 .cache 与 tv 目录在同一站点下';
+      loadingText.textContent = t('Album data not found (layout.bin / strings.json): make sure .cache and the tv folder are on the same site');
       return;
     }
     strings = str;
-    deleted = new Set([...(del?.items || []), ...(del?.purged || [])]
+    // purged 只作审计记录，不参与隐藏（照片可能已恢复或同名重新导入）
+    deleted = new Set((del?.items || [])
       .map(x => typeof x === 'string' ? x.replace(/\\/g, '/') : (x?.rel || '').replace(/\\/g, '/'))
       .filter(Boolean));
+    deletedDirs = (del?.deleted_dirs || [])
+      .map(x => String(x?.rel || '').replace(/\\/g, '/').replace(/\/+$/, ''))
+      .filter(Boolean).map(p => p + '/');
     covers = (cov?.albums && typeof cov.albums === 'object') ? cov.albums : {};
     moves = albApi?.moves || {};
+    albumCreated = albApi?.created || {};
+    // 隐藏照片在 TV 只读端任何位置都不露出（相册/目录/收藏/幻灯片/封面）
+    let privateRels = [];
+    if (src.privateApi) {
+      privateRels = privateApi?.rels || [];
+    } else if (src.privateFile) {
+      try {
+        const r = await fetch(src.privateFile + '?t=' + Date.now(), { cache: 'no-store' });
+        if (r.ok) privateRels = (await r.text()).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      } catch (_) {}
+    }
+    privates = new Set(privateRels.map(x => x.replace(/\\/g, '/')));
 
     const dv = new DataView(bin);
     const count = Math.floor(bin.byteLength / REC);
@@ -234,7 +267,7 @@
     }
     byId = new Map(items.map(it => [it.id, it]));
     refineVideoOrder(items);
-    progress(75, '正在读取收藏夹与目录…');
+    progress(75, t('Reading favorites and folders...'));
 
     // 收藏：服务端 favorites.txt 为准，按 rel 映射回索引，保持时间倒序
     let favRels = [];
@@ -271,8 +304,8 @@
       return d;
     }
     for (const it of items) {
-      const rel = moves[it.src] || it.src;
-      if (isHidden(rel)) continue;
+      const rel = canonicalRel(it.src);
+      if (isHidden(it.src)) continue;
       const segs = rel.split('/');
       segs.pop();
       let prefix = '';
@@ -309,26 +342,29 @@
     function coverOf(name, list) {
       const manual = covers[name];
       if (manual) {
-        const id = pathToId.get(manual.replace(/\\/g, '/').replace(/\.[^.]+$/, ''));
-        if (id && byId.has(id)) return byId.get(id);
+        const rel = manual.replace(/\\/g, '/');
+        if (!isHidden(rel)) {
+          const id = pathToId.get(rel.replace(/\.[^.]+$/, ''));
+          if (id && byId.has(id)) return byId.get(id);
+        }
       }
       return list[0] || null;
     }
 
     const albumCollections = albumNames.map(name => {
       const list = (albumMap.get(name) || []).slice().sort(sortItems);
-      return { title: name, sub: `${list.length} 张`, cover: coverOf(name, list), items: list };
+      return { title: name, sub: t('{0} photos', list.length), cover: coverOf(name, list), items: list };
     }).filter(a => a.items.length > 0);
 
     const topDirs = Array.from(dirMap.values())
       .filter(d => !d.parent)
       .sort((a, b) => cmpNewest(a.path, b.path));
 
-    progress(95, '正在布置首页…');
+    progress(95, t('Arranging home screen...'));
     render(favItems, albumCollections, topDirs, items.length);
     home.classList.remove('hidden');
     view = 'home';
-    progress(100, '就绪');
+    progress(100, t('Ready'));
     setTimeout(() => loading.classList.add('hidden'), 220);
   }
 
@@ -374,34 +410,34 @@
     shortcutEntries = []; albumEntries = []; dirEntries = [];
     favBox.innerHTML = ''; albBox.innerHTML = ''; dirBox.innerHTML = '';
 
-    const allVisible = items.filter(it => !isHidden(moves[it.src] || it.src)).sort(sortItems);
-    $('#stats').textContent = `${allVisible.length.toLocaleString()} 张照片 · ${albums.length} 个相册`;
-    $('#favSub').textContent = `${favItems.length} 张精选 · ${allVisible.length.toLocaleString()} 张全部照片`;
-    $('#albumSub').textContent = `${albums.length} 个相册 · 新的在前`;
-    $('#dirSub').textContent = `${topDirs.length} 个顶层目录 · 可逐级进入`;
+    const allVisible = items.filter(it => !isHidden(it.src)).sort(sortItems);
+    $('#stats').textContent = t('{0} photos · {1} albums', allVisible.length.toLocaleString(), albums.length);
+    $('#favSub').textContent = t('{0} featured · {1} all photos', favItems.length, allVisible.length.toLocaleString());
+    $('#albumSub').textContent = t('{0} albums · newest first', albums.length);
+    $('#dirSub').textContent = t('{0} top-level folders · browse step by step', topDirs.length);
 
-    const favCollection = { title: '收藏夹', items: favItems, extraCovers: favItems.slice(1, 3) };
+    const favCollection = { title: t('Favorites'), items: favItems, extraCovers: favItems.slice(1, 3) };
     const favCard = makeCard({
-      title: '收藏夹', sub: favItems.length ? `${favItems.length} 张精选` : '暂无内容',
+      title: t('Favorites'), sub: favItems.length ? t('{0} featured', favItems.length) : t('No content'),
       coverItem: favItems[0] || null, extraCovers: favCollection.extraCovers,
-      hero: true, badge: '★ 收藏', action: () => openSlideshow(favCollection),
+      hero: true, badge: t('★ Favorites'), action: () => openSlideshow(favCollection),
     });
     favBox.appendChild(favCard);
     shortcutEntries.push({ el: favCard, row: 'favRow' });
 
-    const allCollection = { title: '全部照片', items: allVisible, extraCovers: allVisible.slice(1, 3) };
+    const allCollection = { title: t('All Photos'), items: allVisible, extraCovers: allVisible.slice(1, 3) };
     const allCard = makeCard({
-      title: '全部照片', sub: `${allVisible.length.toLocaleString()} 张 · 自动播放`,
+      title: t('All Photos'), sub: t('{0} photos · auto play', allVisible.length.toLocaleString()),
       coverItem: allVisible[0] || null, extraCovers: allCollection.extraCovers,
-      hero: true, badge: '照片', action: () => openSlideshow(allCollection),
+      hero: true, badge: t('Photos'), action: () => openSlideshow(allCollection),
     });
     favBox.appendChild(allCard);
     shortcutEntries.push({ el: allCard, row: 'favRow' });
 
     for (const d of topDirs) {
       const el = makeCard({
-        title: d.path, sub: `${d.items.length} 张（含子目录）`,
-        coverItem: d.cover, badge: '目录',
+        title: d.path, sub: t('{0} photos (including subfolders)', d.items.length),
+        coverItem: d.cover, badge: t('Folder'),
         action: () => openDir(d.path),
       });
       dirBox.appendChild(el);
@@ -430,22 +466,24 @@
   function showDirView() {
     const path = dirStack.join('/');
     const d = dirMap.get(path) || { path, parent: '', children: [], count: 0, cover: null, items: [] };
-    const playable = d.items.filter(it => !isHidden(moves[it.src] || it.src));
-    const collection = { title: path || '全部照片', items: playable, extraCovers: playable.slice(1, 3) };
+    const playable = d.items.filter(it => !isHidden(it.src));
+    const collection = { title: path || t('All Photos'), items: playable, extraCovers: playable.slice(1, 3) };
 
-    $('#dirTitle').textContent = path ? '目录 / ' + path : '目录 / 全部照片';
-    $('#dirPathText').textContent = path ? `${d.children.length} 个子目录 · ${playable.length} 张照片` : '选择顶层目录逐级浏览';
-    $('#dirCount').textContent = `${playable.length.toLocaleString()} 张`;
+    $('#dirTitle').textContent = path ? t('Folder / {0}', path) : t('Folder / All Photos');
+    $('#dirPathText').textContent = path
+      ? t('{0} subfolders · {1} photos', d.children.length, playable.length)
+      : t('Select a top-level folder to browse');
+    $('#dirCount').textContent = t('{0} photos', playable.length.toLocaleString());
 
     const box = $('#dirViewCards');
     box.innerHTML = '';
     focusables = [];
 
     const playCard = makeCard({
-      title: path ? '播放当前目录' : '播放全部照片',
-      sub: `${playable.length} 张 · 幻灯片`,
+      title: path ? t('Play current folder') : t('Play all photos'),
+      sub: t('{0} photos · slideshow', playable.length),
       coverItem: playable[0] || null, extraCovers: playable.slice(1, 3),
-      hero: true, badge: '幻灯片',
+      hero: true, badge: t('Slideshow'),
       action: () => openSlideshow(collection),
     });
     box.appendChild(playCard);
@@ -455,8 +493,8 @@
       .sort((a, b) => cmpNewest(a.path.split('/').pop(), b.path.split('/').pop()));
     for (const c of children) {
       const el = makeCard({
-        title: c.path.split('/').pop(), sub: `${c.items.length} 张`,
-        coverItem: c.cover, badge: '子目录',
+        title: c.path.split('/').pop(), sub: t('{0} photos', c.items.length),
+        coverItem: c.cover, badge: t('Subfolder'),
         action: () => { dirStack.push(c.path.split('/').pop()); showDirView(); },
       });
       box.appendChild(el);
@@ -465,7 +503,7 @@
 
     if (path) {
       const up = makeCard({
-        title: '返回上一级', sub: '或按返回键',
+        title: t('Back to parent'), sub: t('or press Back'),
         coverItem: null, hero: false,
         action: () => backDir(),
       });
@@ -550,7 +588,7 @@
   function toggleImmersive() {
     immersive = !immersive;
     slideshow.classList.toggle('immersive', immersive);
-    $('#fsBtn').textContent = immersive ? '退出全屏' : '全屏';
+    $('#fsBtn').textContent = immersive ? t('Exit Fullscreen') : t('Fullscreen');
     if (immersive) {
       const p = document.documentElement.requestFullscreen?.();
       if (p && p.catch) p.catch(() => {});
@@ -570,7 +608,7 @@
     slideshow.classList.remove('hidden');
     view = 'slideshow';
     playing = true;
-    $('#pauseBtn').textContent = '暂停';
+    $('#pauseBtn').textContent = t('Pause');
     renderSlide();
     showControls();
     // TV/浏览器全屏：需要用户手势（进入幻灯片通常由确认键触发），失败则保留沉浸式页面全屏
@@ -641,8 +679,8 @@
     ].filter(Boolean).join('   ·   ');
     const hint = $('#slideHint');
     if (hint) hint.textContent = isVideoSlide
-      ? '左右键 ±10秒   确认 暂停 / 连按两次下一项   双击下一项   返回退出'
-      : '左右键 切换   确认 / 空格 暂停   菜单键 / F 全屏   返回退出';
+      ? t('Left / Right: ±10s   OK: pause / double OK: next   Double click: next   Back: exit')
+      : t('Left / Right: switch   OK / Space: pause   Menu / F: fullscreen   Back: exit');
 
     if (it.isVideo) {
       slideshow.classList.add('is-video');
@@ -678,7 +716,7 @@
     if (isVideoSlide) {
       if (slideVideo.paused) slideVideo.play().catch(() => {});
       else slideVideo.pause();
-      $('#pauseBtn').textContent = slideVideo.paused ? '继续' : '暂停';
+      $('#pauseBtn').textContent = slideVideo.paused ? t('Resume') : t('Pause');
       return;
     }
     if (paused) {
@@ -692,7 +730,7 @@
       clearTimeout(slideTimer);
       slideProgress.style.width = (Math.min(1, slideElapsed / SLIDE_MS) * 100) + '%';
     }
-    $('#pauseBtn').textContent = paused ? '继续' : '暂停';
+    $('#pauseBtn').textContent = paused ? t('Resume') : t('Pause');
   }
 
   slideVideo.addEventListener('loadedmetadata', updateVideoTime);
@@ -723,7 +761,7 @@
     if (!document.fullscreenElement) {
       immersive = false;
       slideshow.classList.remove('immersive');
-      $('#fsBtn').textContent = '全屏';
+      $('#fsBtn').textContent = t('Fullscreen');
     }
   });
 
@@ -775,5 +813,5 @@
   }
   updateClock();
   setInterval(updateClock, 30000);
-  load();
+  I18N.ready.then(load);
 })();

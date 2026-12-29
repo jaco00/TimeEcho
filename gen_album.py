@@ -4,23 +4,24 @@
 gen_album.py — 静态相册生成器
 
 扫描照片源目录，从 EXIF 提取拍摄时间与 GPS，把同名视频归入对应照片，
-生成缩略图（WebP，自适应尺寸）与静态数据（二进制 layout.bin + 人看的 layout.json），
+生成缩略图（WebP，自适应尺寸）与静态数据（layout.bin + strings.json + exif.json），
 供前端照片墙 / 相册 / 地图使用。缩略图与 EXIF 分开处理：默认复用已有缩略图，
-补 EXIF 只重解析元数据；只有配置变更 / --regen-thumbs / --force 才重生成缩略图。
+补 EXIF 只重解析元数据；只有配置变更 / 原图变更 / 缩略图缺失 / --regen-thumbs 才重生成缩略图，
+--force 完整重建索引时同样优先复用磁盘上已有的缩略图。
 
 用法：
     python gen_album.py                          # 增量生成；完成后自动启动 serve.py
     python gen_album.py --source D:\\photos       # 直接指定照片源目录（覆盖 config）
     python gen_album.py --regen-thumbs           # 只强制重新生成全部缩略图（EXIF 走增量）
     python gen_album.py --refresh-exif           # 只重新解析 EXIF，复用已有缩略图
-    python gen_album.py --force                  # 强制全量重建所有数据（清断点）
+    python gen_album.py --force                  # 完整重建索引 + 重解析 EXIF（复用已有缩略图，清断点）
     python gen_album.py --source D:\\photos --force  # 换目录并全量重建
     python gen_album.py --workers 4              # 覆盖进程数
     python gen_album.py --no-serve               # 生成后不自动启动服务
     python gen_album.py --config xxx.json        # 换配置文件
     python initalbum.py                          # 初始化相册目录 + 写配置 + 设置管理密码（推荐入口）
     python gen_album.py --set-pwd                # 旧版兼容入口，建议改用上面的脚本
-    python gen_album.py --purge-recycle          # 确认删除 delete.json 里的文件并重新扫描
+    python gen_album.py --purge-recycle          # 把相册回收站里的条目移入系统回收站并重新扫描
     python gen_album.py --keep-recycle           # 保留 delete.json 记录，跳过删除提示
 """
 from __future__ import annotations
@@ -44,6 +45,9 @@ import warnings
 import traceback
 from datetime import datetime
 from pathlib import Path
+
+import index_store as ix
+from index_lock import IndexLock
 
 from geo_names import GeoNames  # 离线 GPS -> 城市（GeoNames 规则）
 from exif_read import read_detail as extract_exif_detail  # 详细 EXIF（生成期写入静态 exif.json）
@@ -234,101 +238,177 @@ def _console():
     return Console()
 
 
+def _within(base: Path, name: str) -> Path | None:
+    """把回收站记录里的相对路径安全解析到 base 内；越界/盘符/UNC 一律拒绝。"""
+    s = str(name or "").replace("\\", "/").lstrip("/")
+    if not s or "\x00" in s or re.match(r"^[A-Za-z]:", s):
+        return None
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        return None
+    root = base.resolve()
+    try:
+        target = root.joinpath(*parts).resolve()
+        target.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return target
+
+
+def send_to_system_recycle(path: Path) -> None:
+    """把文件或目录移入操作系统回收站（Windows），而不是永久删除。"""
+    if not path.exists():
+        return
+    if os.name != "nt":
+        raise RuntimeError("系统回收站仅 Windows 可用")
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION = 3, 0x0004, 0x0010
+    FOF_ALLOWUNDO, FOF_NOERRORUI = 0x0040, 0x0400
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = str(path.resolve()) + "\0\0"
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0:
+        raise OSError(f"移入系统回收站失败（code={rc}）")
+    if op.fAnyOperationsAborted or path.exists():
+        raise OSError("移入系统回收站未完成")
+
+
 def purge_recycle(source: Path, data_dir: Path, recycle_dir: Path,
                   assume_yes: bool, assume_no: bool) -> bool:
-    """扫描前询问是否彻底删除 delete.json 里的文件。
+    """扫描前询问是否把相册回收站里的条目移入【系统回收站】。
 
-    每个 id 同时检查 A=相册原位置、B=回收站位置，列出到底在哪；
-    确认后两个位置存在的都删，并清空 delete.json。
+    只处理 .albumdata/recyclebin 中 delete.json 记录在案的文件/目录（按显式
+    trash_rel / meta_rel 定位，兼容旧命名），绝不直接 unlink、绝不触碰相册原图目录。
+    只有某条记录关联的所有现存产物都移入系统回收站成功，才从 delete.json 移除该条记录。
     返回 True 表示已经清空（调用方应重新扫描）。
     """
     delete_path = data_dir / DELETE_FILE
     if not delete_path.exists():
         return False
     data = read_delete(delete_path)
-    items = data["items"]
-    if not items:
+    items = data.get("items") or []
+    dirs = data.get("deleted_dirs") or []
+    if not items and not dirs:
         return False
 
-    recycle = recycle_dir
     console = _console()
-    # 路径 -> 存在位置集合
-    rows: list[tuple[object, str, str, str]] = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
+    from rich.table import Table
+
+    def item_paths(it: dict) -> list[Path]:
         rel = str(it.get("rel") or "").strip().replace("\\", "/").lstrip("/")
-        if not rel:
-            continue
-        a = source / rel
-        b = recycle / rel
-        a_ok, b_ok = a.is_file(), b.is_file()
-        mark = "相册+垃圾桶" if a_ok and b_ok else ("相册" if a_ok else ("垃圾桶" if b_ok else "仅元数据"))
-        rows.append((it, rel, mark, ("A" if a_ok else "") + ("B" if b_ok else "")))
+        trash_rel = str(it.get("trash_rel") or it.get("trashRel") or rel).replace("\\", "/").lstrip("/")
+        meta_name = str(it.get("meta_rel") or it.get("metaRel") or "")
+        meta = ix.read_meta_file(recycle_dir, meta_name) if meta_name else None
+        if isinstance(meta, dict):
+            trash_rel = str(meta.get("trashRel") or meta.get("trash_rel") or trash_rel).replace("\\", "/").lstrip("/")
+            meta_name = str(meta.get("metaRel") or meta_name)
+        out: list[Path] = []
+        main = _within(recycle_dir, trash_rel)
+        if main is not None:
+            out.append(main)
+        mname = meta_name or ix.meta_name_for_trash(Path(trash_rel).name)
+        mp = _within(recycle_dir / ".meta", mname)
+        if mp is not None:
+            out.append(mp)
+        tname = str((meta or {}).get("thumb_name") or it.get("thumb_name")
+                    or it.get("thumbRel") or ix.thumb_name_for_trash(Path(trash_rel).name))
+        tp = _within(recycle_dir / ".thumbs", tname)
+        if tp is not None:
+            out.append(tp)
+        for m in ((meta or {}).get("extraMap") or it.get("extraMap") or []):
+            if isinstance(m, dict) and m.get("trashRel"):
+                ep = _within(recycle_dir, str(m["trashRel"]))
+                if ep is not None:
+                    out.append(ep)
+        return list(dict.fromkeys(out))
+
+    def dir_paths(entry: dict) -> list[Path]:
+        trash_rel = str(entry.get("trash_rel") or entry.get("trashRel") or "")
+        meta_name = str(entry.get("meta_rel") or entry.get("metaRel") or "")
+        dir_meta = ix.read_meta_file(recycle_dir, meta_name) if meta_name else None
+        if isinstance(dir_meta, dict):
+            trash_rel = str(dir_meta.get("trashRel") or trash_rel)
+            meta_name = str(dir_meta.get("metaRel") or meta_name)
+        out: list[Path] = []
+        main = _within(recycle_dir, trash_rel)
+        if main is not None:
+            out.append(main)
+        if meta_name:
+            mp = _within(recycle_dir / ".meta", meta_name)
+            if mp is not None:
+                out.append(mp)
+        thumb_dir = str(entry.get("thumb_dir") or (dir_meta or {}).get("thumbDir") or "")
+        if thumb_dir:
+            tp = _within(recycle_dir / ".thumbs", thumb_dir)
+            if tp is not None:
+                out.append(tp)
+        for f in (dir_meta or {}).get("files") or []:
+            if isinstance(f, dict) and f.get("metaRel"):
+                mp = _within(recycle_dir / ".meta", str(f["metaRel"]))
+                if mp is not None:
+                    out.append(mp)
+        return list(dict.fromkeys(out))
+
+    rows: list[tuple[str, str, list[Path]]] = []
+    for it in items:
+        if isinstance(it, dict) and str(it.get("rel") or "").strip():
+            rows.append(("照片", str(it["rel"]).strip().replace("\\", "/"), item_paths(it)))
+    for entry in dirs:
+        if isinstance(entry, dict) and str(entry.get("rel") or "").strip():
+            rows.append(("目录", str(entry["rel"]).strip().replace("\\", "/"), dir_paths(entry)))
 
     if not rows:
         return False
 
-    from rich.text import Text
-    from rich.table import Table
-    table = Table(title="回收站待彻底删除清单", expand=False)
-    table.add_column("位置")
-    table.add_column("id", justify="right")
-    table.add_column("原路径（点击可在资源管理器中打开）")
-
-    counts = {"相册+垃圾桶": 0, "相册": 0, "垃圾桶": 0, "仅元数据": 0}
-    for it, rel, mark, _ in rows:
-        counts[mark] = counts.get(mark, 0) + 1
-
+    table = Table(title="待移入系统回收站的相册回收站条目", expand=False)
+    table.add_column("类型")
+    table.add_column("原路径")
+    table.add_column("相册回收站内的实际位置")
+    for kind, rel, paths in rows[:20]:
+        locs = [str(p.relative_to(recycle_dir.resolve())) for p in paths if p.exists()]
+        table.add_row(kind, rel, "、".join(locs) if locs else "（仅元数据）")
     console.print()
-    console.print(f"  [bold]delete.json 记录了 {len(rows)} 项待彻底删除：[/bold] "
-                  f"相册+垃圾桶 {counts.get('相册+垃圾桶', 0)} · "
-                  f"仅相册 {counts.get('相册', 0)} · "
-                  f"仅垃圾桶 {counts.get('垃圾桶', 0)} · "
-                  f"仅元数据 {counts.get('仅元数据', 0)}")
-
-    for it, rel, mark, _ in rows[:20]:
-        target_a, target_b = source / rel, recycle / rel
-        parts: list[Text] = []
-        if target_a.exists():
-            parts.append(Text("相册", style="bold cyan"))
-            parts.append(Text(" ", style=""))
-            parts.append(Text(target_a.as_posix(), style=f"link {file_uri(target_a)}"))
-        if target_b.exists():
-            if parts:
-                parts.append(Text("  |  ", style=""))
-            parts.append(Text("垃圾桶", style="bold magenta"))
-            parts.append(Text(" ", style=""))
-            parts.append(Text(target_b.as_posix(), style=f"link {file_uri(target_b)}"))
-        if not parts:
-            parts.append(Text("（两个位置都没有文件，仅清理元数据）", style="dim"))
-        combined = Text()
-        for p in parts:
-            combined.append(p)
-        table.add_row(mark, str(it.get("id", "")), combined)
+    console.print(f"  [bold]delete.json 记录了 {len(rows)} 项，即将移入【系统回收站】[/bold]"
+                  f"（可恢复；不直接删除，也不触碰相册原图目录）。")
     console.print(table)
     if len(rows) > 20:
         console.print(f"  … 其余 {len(rows) - 20} 项见 {data_dir / 'purge-list.txt'}")
 
-    # 完整清单落盘，方便核对
     try:
         list_path = data_dir / "purge-list.txt"
         with list_path.open("w", encoding="utf-8") as fh:
-            for it, rel, mark, _ in rows:
-                fh.write(f"[{mark}] id={it.get('id', '')}  {rel}\n")
+            for kind, rel, paths in rows:
+                locs = [str(p.relative_to(recycle_dir.resolve())) for p in paths if p.exists()]
+                fh.write(f"[{kind}] {rel}  {'; '.join(locs)}\n")
     except Exception:  # noqa: BLE001
         pass
 
     if assume_no:
-        console.print("  [dim]--keep-recycle：保留 delete.json，跳过删除。[/dim]")
+        console.print("  [dim]--keep-recycle：保留 delete.json，跳过。[/dim]")
         return False
 
     if not assume_yes:
         if not sys.stdin.isatty():
-            console.print("  [yellow]非交互终端，跳过彻底删除；需要删除请加 --purge-recycle。[/yellow]")
+            console.print("  [yellow]非交互终端，跳过移入系统回收站；需要清理请加 --purge-recycle。[/yellow]")
             return False
         try:
-            answer = input(f"  是否彻底删除以上 {len(rows)} 项？[y/N]: ").strip().lower()
+            answer = input(f"  是否将以上 {len(rows)} 项移入系统回收站？[y/N]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return False
@@ -336,39 +416,49 @@ def purge_recycle(source: Path, data_dir: Path, recycle_dir: Path,
             console.print("  [dim]已取消，delete.json 保持不变。[/dim]")
             return False
 
-    removed_files = 0
-    for it, rel, mark, _ in rows:
-        for base in (source, recycle):
-            target = base / rel
-            if target.is_file():
-                try:
-                    target.unlink()
-                    removed_files += 1
-                except OSError as exc:  # noqa: BLE001
-                    console.print(f"  [red]删除失败 {target}：{exc}[/red]")
-        # 配对视频 / 附带文件（extras 与真实文件同时存在时一起清）
-        for extra in it.get("extras") or []:
-            erel = str(extra).strip().replace("\\", "/").lstrip("/")
-            if not erel:
-                continue
-            for base in (source, recycle):
-                target = base / erel
-                if target.is_file():
-                    try:
-                        target.unlink()
-                        removed_files += 1
-                    except OSError:  # noqa: BLE001
-                        pass
+    if os.name != "nt":
+        console.print("  [yellow]当前系统没有 Windows 回收站，已跳过；delete.json 保持不变。[/yellow]")
+        return False
 
-    write_delete(delete_path, {"version": 1, "items": []})
-    console.print(f"  [green]已彻底删除 {removed_files} 个文件，清空 delete.json。[/green]")
-    # 空目录顺手清掉（只删空的，非空保留）
-    try:
-        if recycle.is_dir() and not any(recycle.iterdir()):
-            recycle.rmdir()
-    except OSError:
-        pass
-    return True
+    ok_items, ok_dirs = [], []
+    moved = 0
+    for kind, rel, paths in rows:
+        entry = next((x for x in (items if kind == "照片" else dirs)
+                      if isinstance(x, dict) and str(x.get("rel") or "").strip().replace("\\", "/") == rel), None)
+        try:
+            for p in paths:
+                if p.exists():
+                    send_to_system_recycle(p)
+                    moved += 1
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"  [red]移入系统回收站失败 {rel}：{exc}[/red]（保留该条记录）")
+            continue
+        (ok_items if kind == "照片" else ok_dirs).append(entry)
+        if not any(p.exists() for p in paths):
+            console.print(f"  [dim]已移入系统回收站：{kind} {rel}[/dim]")
+
+    if not ok_items and not ok_dirs:
+        console.print("  [yellow]没有成功移入系统回收站的条目，delete.json 未改动。[/yellow]")
+        return False
+
+    ok_item_set = {id(x) for x in ok_items}
+    ok_dir_set = {id(x) for x in ok_dirs}
+    remaining_items = [x for x in items if id(x) not in ok_item_set]
+    remaining_dirs = [x for x in dirs if id(x) not in ok_dir_set]
+    purged = set(str(x) for x in data.get("purged", []) if isinstance(x, str))
+    for x in ok_items:
+        purged.add(str(x.get("rel") or "").replace("\\", "/"))
+    for x in ok_dirs:
+        r = str(x.get("rel") or "").replace("\\", "/").rstrip("/")
+        if r:
+            purged.add(r + "/")
+    data["items"] = remaining_items
+    data["deleted_dirs"] = remaining_dirs
+    data["purged"] = sorted(purged)
+    write_delete(delete_path, data)
+    console.print(f"  [green]已将 {moved} 个文件/目录移入系统回收站；"
+                  f"剩余 {len(remaining_items)} 张照片、{len(remaining_dirs)} 个目录。[/green]")
+    return not remaining_items and not remaining_dirs
 
 
 # ---------------------------------------------------------------- EXIF 工具
@@ -929,69 +1019,8 @@ def write_outputs(
             flags,
         )
 
-    (cache_dir / "layout.bin").write_bytes(buf)
+    # Z 方案：不再写 41MB 的 layout.json 明文镜像；layout.bin + strings.json 是唯一主索引。
     checksum = zlib.crc32(buf) & 0xFFFFFFFF
-
-    # 人看的镜像：同序同 id
-    mirror = []
-    for r in ordered:
-        mirror.append(
-            {
-                "id": r["id"],
-                "name": r["name"],
-                "src": r["rel"],
-                "thumb": r["thumb"],
-                "ts": r["ts"],
-                "date": (
-                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
-                    if r["ts"]
-                    else None
-                ),
-                "w": r["tw"],
-                "h": r["th"],
-                "gps": list(r["gps"]) if r["gps"] else None,
-                "place": strings["places"][r.get("placeId", 0)]
-                if r.get("placeId", 0) < len(strings["places"])
-                else None,
-                "place_key": r.get("placeKey", ""),
-                "place_zh": (
-                    (strings.get("geoPlaces") or [None])[r.get("placeId", 0)] or {}
-                ).get("zh", ""),
-                "place_en": (
-                    (strings.get("geoPlaces") or [None])[r.get("placeId", 0)] or {}
-                ).get("en", ""),
-                "camera": strings["cameras"][r.get("camId", 0)]
-                if r.get("camId", 0) < len(strings["cameras"])
-                else None,
-                "album": strings["albums"][r.get("albumId", 0)]
-                if r.get("albumId", 0) < len(strings["albums"])
-                else None,
-                "is_video": r["is_video"],
-                "paired": bool(r.get("paired")),
-                "is_live": bool(r.get("isLive")),
-                "live_video": r.get("liveVideo", ""),
-                "duration": float(r.get("duration") or 0) if (r["is_video"] or r.get("isLive")) else 0.0,
-                "favorite": bool(r.get("favorite")),
-                "size": r["size"],
-                "thumbId": r.get("thumbId", r["id"]),
-            }
-        )
-    with open(cache_dir / "layout.json", "w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "version": 3,
-                "count": len(ordered),
-                "checksum": checksum,
-                "record_size": 40,
-                "items": mirror,
-            },
-            fh,
-            ensure_ascii=False,
-            indent=1,
-        )
-
-    with open(cache_dir / "strings.json", "w", encoding="utf-8") as fh:
-        json.dump(strings, fh, ensure_ascii=False)
 
     # 详细 EXIF 静态表：下标 = 照片 id，前端按 id 直接取。
     # 这是路由器上无 Pillow 时信息面板的唯一数据来源，必须随每次生成写出。
@@ -1000,7 +1029,19 @@ def write_outputs(
                    "iso", "exposure", "aperture", "focal", "focal35",
                    "lat", "lon", "alt", "width", "height", "file_type", "ok", "error")
     max_id = max((r["id"] for r in ordered), default=-1)
-    exif_items: list[dict | None] = [None] * (max_id + 1)
+    try:
+        prev_len = len(json.loads((cache_dir / "strings.json").read_text(encoding="utf-8")).get("paths") or [])
+    except Exception:  # noqa: BLE001
+        prev_len = 0
+    arr_len = max(max_id + 1, prev_len)
+    exif_items: list[dict | None] = [None] * arr_len
+    if len(strings["paths"]) < arr_len:
+        strings["paths"].extend([""] * (arr_len - len(strings["paths"])))
+        strings["names"].extend([""] * (arr_len - len(strings["names"])))
+        strings["thumbs"].extend([""] * (arr_len - len(strings["thumbs"])))
+        strings["durations"].extend([0.0] * (arr_len - len(strings["durations"])))
+        strings["liveVideos"].extend([""] * (arr_len - len(strings["liveVideos"])))
+    str_bytes = json.dumps(strings, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     exif_count = 0
     for r in ordered:
         d = r.get("exif_detail")
@@ -1015,38 +1056,16 @@ def write_outputs(
                 slim[k] = None
         exif_items[r["id"]] = slim
         exif_count += 1
-    with open(cache_dir / "exif.json", "w", encoding="utf-8") as fh:
-        json.dump({"version": 1, "count": exif_count, "items": exif_items},
-                  fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    exif_bytes = json.dumps({"version": 1, "count": exif_count, "items": exif_items},
+                            ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    # 三件套落盘顺序：strings -> exif -> layout.bin（最后落盘作提交点）
+    ix.atomic_write(cache_dir / "strings.json", str_bytes)
+    ix.atomic_write(cache_dir / "exif.json", exif_bytes)
+    ix.atomic_write(cache_dir / "layout.bin", buf)
 
-    with open(cache_dir / "albums.json", "w", encoding="utf-8") as fh:
-        json.dump({"albums": albums}, fh, ensure_ascii=False, indent=1)
-
-    # 视频墙列表：真视频（is_video 且非动态图），按时间倒序，供前端直接渲染视频墙。
-    # 每条带稳定 rel 与展示所需字段，前端不必再从 6.4 万条 layout 里逐条判断 isVideo。
-    video_items = []
-    for r in ordered:
-        if not r["is_video"] or r.get("isLive"):
-            continue
-        video_items.append({
-            "id": r["id"],
-            "rel": r["rel"],
-            "name": r["name"],
-            "ts": r["ts"] or 0,
-            "duration": float(r.get("duration") or 0),
-            "w": r["tw"],
-            "h": r["th"],
-            "size": r["size"],
-            "albumId": r.get("albumId", 0),
-        })
-    with open(cache_dir / "videos.json", "w", encoding="utf-8") as fh:
-        json.dump(
-            {"version": 1, "count": len(video_items), "items": video_items},
-            fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
-        )
-
+    # Z 方案：albums.json / videos.json 不再产出；相册来自文件系统目录，视频墙由前端现场过滤。
     schema = {
-        "version": 3,
+        "version": 4,
         "record_size": 40,
         "byte_order": "little",
         "count": len(ordered),
@@ -1083,6 +1102,9 @@ def write_outputs(
         "albums": len(albums),
         "layout_bin_bytes": len(buf),
         "checksum": checksum,
+        "layout_crc32": checksum,
+        "strings_crc32": zlib.crc32(str_bytes) & 0xFFFFFFFF,
+        "exif_crc32": zlib.crc32(exif_bytes) & 0xFFFFFFFF,
         "gps_datum": params["gps_datum"],
         "geo_enabled": bool(params.get("geo_enabled")),
         "geo_resolved": int(params.get("geo_resolved") or 0),
@@ -1210,12 +1232,345 @@ def auto_start_server(root: Path, cfg: dict) -> None:
         print(f"  [serve] 进程已拉起但未响应，请查看 {log_path}")
 
 
-def main(argv: list[str] | None = None) -> int:
+# ---------------------------------------------------------------- Z 方案：rel 归一化与导入冲突
+def _canon_rel(rel: str, moves: dict) -> str:
+    cur = str(rel or "").replace("\\", "/").lstrip("/")
+    for _ in range(12):
+        nxt = moves.get(cur)
+        if not nxt or str(nxt) == cur:
+            return cur
+        cur = str(nxt).replace("\\", "/").lstrip("/")
+    return cur
+
+
+def _read_json_safe(path: Path, default):
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, type(default)) else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _write_json_safe(path: Path, obj) -> None:
+    ix.atomic_write_json(path, obj)
+
+
+def _drop_dormant_rel(rel: str, data_dir: Path, moves: dict) -> None:
+    """彻底替换同名照片时，清掉旧照片休眠的收藏/封面/标签，防止贴到新照片上。"""
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    if not rel:
+        return
+    # 收藏
+    fav = data_dir / "favorites.txt"
+    if fav.is_file():
+        lines = [l for l in fav.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if l.strip() and _canon_rel(l.strip().replace("\\", "/"), moves) != rel]
+        ix.atomic_write(fav, ("\n".join(dict.fromkeys(lines)) + "\n").encode("utf-8"))
+    # 封面
+    cov = data_dir / "cover.json"
+    data = _read_json_safe(cov, {"version": 1, "albums": {}})
+    albums = data.get("albums") or {}
+    changed = False
+    for name, cr in list(albums.items()):
+        if _canon_rel(str(cr), moves) == rel:
+            albums.pop(name, None)
+            changed = True
+    if changed:
+        _write_json_safe(cov, data)
+    # AI 标签明细与倒排表
+    cls = data_dir / "ai-classify"
+    done = cls / "done.jsonl"
+    if done.is_file():
+        keep = []
+        for line in done.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                if _canon_rel(str(json.loads(line).get("rel") or ""), moves) == rel:
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            keep.append(line)
+        ix.atomic_write(done, ("\n".join(keep) + "\n").encode("utf-8"))
+    listdir = cls / "lists"
+    if listdir.is_dir():
+        for p in listdir.glob("*.list"):
+            if not p.is_file():
+                continue
+            keep = [l for l in p.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if l.strip() and _canon_rel(l.strip().replace("\\", "/"), moves) != rel]
+            if keep:
+                ix.atomic_write(p, ("\n".join(dict.fromkeys(keep)) + "\n").encode("utf-8"))
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
+def _resolve_trash_conflicts(source: Path, files: list[tuple[str, Path]],
+                             data_dir: Path, recycle_dir: Path,
+                             thumb_dir: Path, cache: dict) -> None:
+    """导入遇到与回收站归档包同 rel 的文件：按 size + 采样 hash 判定恢复 / 替换。"""
+    delete_path = data_dir / "delete.json"
+    data = _read_json_safe(delete_path, {"version": 1, "items": [], "purged": [], "deleted_dirs": []})
+    items = [d for d in (data.get("items") or []) if isinstance(d, dict)]
+    by_rel = {str(d.get("rel") or ""): d for d in items}
+    moves = (_read_json_safe(data_dir / "moves.json", {"version": 1, "moves": {}}).get("moves") or {})
+    changed = False
+    for rel, abs_path in files:
+        mp = ix.find_meta_path(recycle_dir, rel, data)
+        meta = None
+        if mp is not None and mp.is_file():
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                meta = None
+        if meta is None:
+            meta = ix.read_meta(recycle_dir, rel)
+        if meta is None:
+            continue
+        try:
+            now_fp = ix.file_fingerprint(abs_path)
+        except OSError:
+            continue
+        same = bool(meta.get("fp") and now_fp == meta["fp"])
+        if same:
+            # 同一张照片被手动拷回：视为恢复，休眠的收藏/封面/标签保留
+            src = recycle_dir / str(meta.get("trashRel") or meta.get("trash_rel") or rel)
+            if src.is_file() and str(src.resolve()).startswith(str(recycle_dir.resolve()) + os.sep):
+                try:
+                    src.unlink()
+                except OSError:
+                    pass
+            thumb_rel = str((meta.get("strings") or {}).get("thumb") or (rel + ".thumb.webp"))
+            tn = meta.get("thumbRel") or (hashlib.sha256(rel.encode("utf-8")).hexdigest()[:24] + ".webp")
+            ts = recycle_dir / ".thumbs" / str(tn).replace("\\", "/").lstrip("/")
+            td = thumb_dir / thumb_rel
+            if ts.is_file() and not td.is_file():
+                try:
+                    td.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(ts), str(td))
+                except OSError:
+                    pass
+        else:
+            # 同名新照片：清归档包与休眠收藏/封面/标签，干净入库
+            _drop_dormant_rel(rel, data_dir, moves)
+        if mp is not None:
+            try:
+                mp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            ix.delete_meta(recycle_dir, rel)
+        cache.pop(rel, None)
+        if rel in by_rel:
+            items.remove(by_rel.pop(rel))
+            changed = True
+    if changed:
+        data["items"] = items
+        _write_json_safe(delete_path, data)
+
+
+def _normalize_rels_after_import(source: Path, data_dir: Path,
+                                 recycle_dir: Path, strings: dict) -> None:
+    """折叠 moves 链 -> 指纹校验 -> 一次性把历史 rel 归一到当前 rel -> 备份并清 moves。"""
+    moves_path = data_dir / "moves.json"
+    mdata = _read_json_safe(moves_path, {"version": 1, "moves": {}})
+    moves = mdata.get("moves") or {}
+    if not isinstance(moves, dict) or not moves:
+        return
+    fps = mdata.get("fps") if isinstance(mdata.get("fps"), dict) else {}
+    order = list(moves.items())
+    last_target = str(order[-1][1]) if order else ""
+    folded: dict[str, str] = {}
+    for left in moves:
+        cur = str(left)
+        seen = set()
+        while cur in moves and cur not in seen:
+            seen.add(cur)
+            nxt = str(moves[cur] or "")
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        folded[str(left)] = last_target if cur in seen else cur
+    # 指纹校验终点：有 fps 时严格比对，无 fps 时弱校验（目标文件存在）
+    mapping: dict[str, str] = {}
+    for left, target in folded.items():
+        if not target:
+            continue
+        abs_t = source / target
+        if not abs_t.is_file():
+            continue
+        if target in fps:
+            try:
+                if ix.file_fingerprint(abs_t) != fps[target]:
+                    continue
+            except OSError:
+                continue
+        mapping[left] = target
+
+    def mp(rel: str) -> str:
+        r = str(rel or "").replace("\\", "/").lstrip("/")
+        suffix = ""
+        for tail in (".thumb.webp",):
+            if r.endswith(tail):
+                r, suffix = r[:-len(tail)], tail
+                break
+        return mapping.get(r, r) + suffix
+
+    cur_rels = set(str(p) for p in (strings.get("paths") or []) if p)
+    delete_data = _read_json_safe(data_dir / "delete.json",
+                                  {"version": 1, "items": [], "purged": [], "deleted_dirs": []})
+    trash_rels = {mp(str(d.get("rel") or "")) for d in (delete_data.get("items") or [])
+                  if isinstance(d, dict) and d.get("rel")}
+    for entry in delete_data.get("deleted_dirs") or []:
+        if isinstance(entry, dict):
+            for r in entry.get("rels") or []:
+                trash_rels.add(mp(str(r)))
+    valid = cur_rels | trash_rels
+
+    # 1) done.jsonl：按 rel 归一、去重（同 rel 保留 ts 最新）、剔除死 rel
+    done = data_dir / "ai-classify" / "done.jsonl"
+    if done.is_file():
+        best: dict[str, str] = {}
+        for line in done.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                rel = mp(obj.get("rel") or "")
+            except Exception:  # noqa: BLE001
+                continue
+            if rel not in valid:
+                continue
+            obj["rel"] = rel
+            payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            old = best.get(rel)
+            if old is None or float(obj.get("ts") or 0) >= float(json.loads(old).get("ts") or 0):
+                best[rel] = payload
+        ix.atomic_write(done, ("\n".join(best.values()) + "\n").encode("utf-8"))
+
+    # 2) 21 个标签倒排表
+    listdir = data_dir / "ai-classify" / "lists"
+    if listdir.is_dir():
+        for p in listdir.glob("*.list"):
+            if not p.is_file():
+                continue
+            keep = dict.fromkeys(mp(l) for l in
+                                 p.read_text(encoding="utf-8", errors="replace").splitlines()
+                                 if l.strip())
+            keep = [r for r in keep if r in valid]
+            if keep:
+                ix.atomic_write(p, ("\n".join(keep) + "\n").encode("utf-8"))
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    # 3) delete.json（含 thumb_rel 与目录归档清单）
+    for d in delete_data.get("items") or []:
+        if not isinstance(d, dict):
+            continue
+        d["rel"] = mp(d.get("rel") or "")
+        if d.get("thumb_rel"):
+            d["thumb_rel"] = mp(d["thumb_rel"])
+    if isinstance(delete_data.get("purged"), list):
+        delete_data["purged"] = sorted({mp(x) for x in delete_data["purged"] if isinstance(x, str)})
+    for entry in delete_data.get("deleted_dirs") or []:
+        if not isinstance(entry, dict):
+            continue
+        entry["rel"] = mp(entry.get("rel") or "")
+        if entry.get("cover_rel"):
+            entry["cover_rel"] = mp(entry["cover_rel"])
+        if isinstance(entry.get("rels"), list):
+            entry["rels"] = [mp(x) for x in entry["rels"]]
+    _write_json_safe(data_dir / "delete.json", delete_data)
+
+    # 4) 归档包内的 rel / strings 路径（trash_rel / trashRel 是回收站内路径，不改）
+    # 新命名 {deletedAt}-{random8}-... 的 meta 不按 rel 重命名，只更新其中的 originalRel；
+    # 旧哈希命名继续按 rel 归一后重命名，保持兼容。
+    metadir = recycle_dir / ".meta"
+    if metadir.is_dir():
+        for p in metadir.glob("*.json"):
+            if not p.is_file():
+                continue
+            obj = _read_json_safe(p, None)
+            if not isinstance(obj, dict):
+                continue
+            changed = False
+            new_style = bool(obj.get("originalRel") or obj.get("type"))
+            old_rel = str(obj.get("originalRel") or obj.get("rel") or "")
+            new_rel = mp(old_rel)
+            if new_rel != old_rel:
+                if new_style:
+                    if "originalRel" in obj:
+                        obj["originalRel"] = new_rel
+                    if "rel" in obj:
+                        obj["rel"] = new_rel
+                    changed = True
+                else:
+                    obj["rel"] = new_rel
+                    np = ix.meta_path(recycle_dir, new_rel)
+                    try:
+                        p.replace(np)
+                        p = np
+                        changed = True
+                    except OSError:
+                        pass
+            if new_style and obj.get("type") == "directory":
+                for f in obj.get("files") or []:
+                    if isinstance(f, dict) and f.get("originalRel"):
+                        nfr = mp(str(f["originalRel"]))
+                        if nfr != f["originalRel"]:
+                            f["originalRel"] = nfr
+                            changed = True
+            s = obj.get("strings")
+            if isinstance(s, dict):
+                for k in ("thumb", "liveVideo"):
+                    if s.get(k) and mp(s[k]) != s[k]:
+                        s[k] = mp(s[k])
+                        changed = True
+            if changed:
+                _write_json_safe(p, obj)
+
+    # 5) 收藏、隐藏清单与封面幂等核对（本就是当前 rel）
+    fav = data_dir / "favorites.txt"
+    if fav.is_file():
+        lines = [mp(l) for l in fav.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+        ix.atomic_write(fav, ("\n".join(dict.fromkeys(lines)) + "\n").encode("utf-8"))
+    priv = data_dir / "private.txt"
+    if priv.is_file():
+        lines = [mp(l) for l in priv.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+        ix.atomic_write(priv, ("\n".join(dict.fromkeys(lines)) + "\n").encode("utf-8"))
+    cov = data_dir / "cover.json"
+    cdata = _read_json_safe(cov, {"version": 1, "albums": {}})
+    if isinstance(cdata.get("albums"), dict):
+        changed = False
+        for name, cr in list(cdata["albums"].items()):
+            ncr = mp(cr)
+            if ncr != cr:
+                cdata["albums"][name] = ncr
+                changed = True
+        if changed:
+            _write_json_safe(cov, cdata)
+
+    # 6) 全部成功后备份并清空已消化的 moves
+    try:
+        shutil.copy2(moves_path, moves_path.with_name(
+            f"moves.bak-{time.strftime('%Y%m%d-%H%M%S')}.json"))
+    except OSError:
+        pass
+    _write_json_safe(moves_path, {"version": 2, "moves": {}, "fps": {}})
+
+
+def _generate_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="静态相册生成器")
     here = Path(__file__).resolve().parent
     parser.add_argument("--config", default=str(here / "config.json"), help="配置文件路径")
     parser.add_argument("--source", default=None, help="照片源目录（覆盖 config.json 的 source_dir，相对路径相对 config 所在目录）")
-    parser.add_argument("--force", action="store_true", help="强制重建：重新解析全部 EXIF + 重新生成全部缩略图 + 重建 bin/json")
+    parser.add_argument("--force", action="store_true", help="完整重建：清断点、重新解析全部 EXIF 与索引；已有缩略图直接复用，除非同时传 --regen-thumbs")
     parser.add_argument("--regen-thumbs", action="store_true", help="只强制重新生成全部缩略图（EXIF 仍走增量，省时间）")
     parser.add_argument("--refresh-exif", action="store_true", help="只重新解析全部 EXIF，复用已有缩略图（补了 EXIF 元数据时用）")
     parser.add_argument("--workers", type=int, default=None, help="进程数（覆盖配置）")
@@ -1225,7 +1580,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set-pwd", "--set_pwd", dest="set_pwd", action="store_true",
                         help="交互设置管理密码（输入两次；不接任何参数，避免特殊字符被 shell 解释）")
     parser.add_argument("--purge-recycle", action="store_true",
-                        help="确认彻底删除 delete.json 里的文件：相册目录 + 回收站两个位置都删")
+                        help="把相册回收站里记录在案的文件/目录移入【系统回收站】（Windows 可恢复；不动相册原图）")
     parser.add_argument("--keep-recycle", action="store_true",
                         help="保留 delete.json 记录，跳过彻底删除提示")
     args = parser.parse_args(argv)
@@ -1339,7 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
     purged_rels = [str(d.get("rel", "")) for d in read_delete(delete_path).get("items", [])
                    if isinstance(d, dict)] if delete_path.exists() else []
     if purge_recycle(source, data_dir, recycle_dir, args.purge_recycle, args.keep_recycle):
-        # 文件已删除，下面按删除后的目录重新扫描，删掉的条目自然不再进 sidecar。
+        # 全部条目已移入系统回收站，下面按删除后的目录重新扫描，删掉的条目自然不再进 sidecar。
         try:
             cache_path = cache_dir / "cache.json"
             if cache_path.exists():
@@ -1445,59 +1800,69 @@ def main(argv: list[str] | None = None) -> int:
     fp = zlib.crc32(f"{thumb_fp}|{video_fp}".encode("utf-8")) & 0xFFFFFFFF
 
     need_exif_reparse = bool(args.force or args.refresh_exif)
-    need_thumb_regen = bool(args.force or args.regen_thumbs)
+    # --force 完整重建索引 + 重解析 EXIF，但不强制重画缩略图：磁盘上已有的直接用；
+    # 只有 --regen-thumbs 或缩略图配置变更才会全量重生，逐文件仍按 mtime/缺失判断。
+    need_thumb_regen = bool(args.regen_thumbs)
     need_video_reparse = False  # 视频配置变化时只重解析视频（抽封面 + 时长）
     cache: dict[str, dict] = {}
     checkpoint_path = cache_dir / "checkpoint.jsonl"
     # raw_cache: rel -> {key, raw}，中断时已解析的逐文件结果（不含全局关联）
     raw_cache: dict[str, dict] = {}
-    if args.force:
-        if checkpoint_path.exists():
-            checkpoint_path.unlink()  # --force 全部重来，清掉续传点
-    else:
-        if cache_path.exists():
+    if args.force and checkpoint_path.exists():
+        checkpoint_path.unlink()  # --force 完整重建，清掉续传点
+    # 即使 --force 也读 cache.json：它记着每个文件的 id、key 与缩略图路径，
+    # 丢掉它会导致所有文件被当成新文件、已有缩略图被误判为需重生。
+    if cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            old_thumb = loaded.get("_thumb_fp", loaded.get("_fingerprint"))
+            old_exif = loaded.get("_exif_fp", loaded.get("_fingerprint"))
+            if old_thumb != thumb_fp:
+                need_thumb_regen = True
+                print("  检测到缩略图配置变更：将重新生成缩略图\n")
+            if old_exif != exif_fp:
+                need_exif_reparse = True
+                print("  检测到 EXIF/GPS 配置变更：将重新解析 EXIF\n")
+            if loaded.get("_video_fp") != video_fp:
+                need_video_reparse = True
+                print("  检测到视频配置变更：将重新提取视频封面与时长\n")
+            cache = loaded.get("files", {})
+        except Exception:
+            cache = {}
+    if not args.force and checkpoint_path.exists():
+        for line in checkpoint_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
             try:
-                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-                old_thumb = loaded.get("_thumb_fp", loaded.get("_fingerprint"))
-                old_exif = loaded.get("_exif_fp", loaded.get("_fingerprint"))
-                if old_thumb != thumb_fp:
-                    need_thumb_regen = True
-                    print("  检测到缩略图配置变更：将重新生成缩略图\n")
-                if old_exif != exif_fp:
-                    need_exif_reparse = True
-                    print("  检测到 EXIF/GPS 配置变更：将重新解析 EXIF\n")
-                if loaded.get("_video_fp") != video_fp:
-                    need_video_reparse = True
-                    print("  检测到视频配置变更：将重新提取视频封面与时长\n")
-                # 无论是否要重解析 EXIF，都要加载缓存：里面存着每个文件的 id 与
-                # 缩略图路径。丢掉它会导致所有文件被当成新文件、缩略图被误重生。
-                cache = loaded.get("files", {})
+                rec = json.loads(line)
+                raw_cache[rec["rel"]] = rec
             except Exception:
-                cache = {}
-        if checkpoint_path.exists():
-            for line in checkpoint_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                    raw_cache[rec["rel"]] = rec
-                except Exception:
-                    continue  # 断电可能损坏最后一行，跳过
-            if need_thumb_regen or need_exif_reparse or need_video_reparse:
-                raw_cache = {}  # 配置变了，旧断点结果不可信
-            elif raw_cache:
-                print(f"  从断点恢复 {len(raw_cache)} 条已解析记录（缩略图与 EXIF 复用）\n")
-    if need_thumb_regen and not args.force:
+                continue  # 断电可能损坏最后一行，跳过
+        if need_thumb_regen or need_exif_reparse or need_video_reparse:
+            raw_cache = {}  # 配置变了，旧断点结果不可信
+        elif raw_cache:
+            print(f"  从断点恢复 {len(raw_cache)} 条已解析记录（缩略图与 EXIF 复用）\n")
+    if need_thumb_regen:
         print("  本次强制重新生成缩略图（--regen-thumbs / 配置变更）\n")
-    # 已占用的 id：来自完整缓存与断点记录。新文件从 0 起找最小空位，
-    # 这样续传/增量/完整跑得到的 id 完全一致，checksum 可复现。
-    used_ids: set[int] = set()
-    for v in cache.values():
-        used_ids.add(int(v.get("id", 0)))
-    for v in raw_cache.values():
-        raw = v.get("raw") or {}
-        if raw:
-            used_ids.add(int(raw.get("id", 0)))
+    # 导入遇到与回收站归档包同 rel 的文件：按 size + 采样 hash 区分「手动拷回 = 恢复」与「同名新照片 = 替换」
+    _resolve_trash_conflicts(source, files, data_dir, recycle_dir, thumb_dir, cache)
+    # Z 方案：id 占用判据 = strings.paths 非空槽位 + 当前 layout.bin 在用 id；
+    # cache.json 的键按 moves 归一化并丢弃已不在索引中的条目，避免 id 泄漏与二义性。
+    exist_store = ix.IndexStore(cache_dir, data_dir).load()
+    used_ids: set[int] = exist_store.ids() | {
+        i for i, p in enumerate(exist_store.strings["paths"]) if p
+    }
+    moves_map = _read_json_safe(data_dir / "moves.json", {"version": 1, "moves": {}}).get("moves") or {}
+    # 动态图配对视频不作为独立照片进 strings.paths，而是挂在 strings.liveVideos 上；
+    #  pruning 缓存时必须把它算进「当前已在索引中的 rel」，否则每次增量导入都会
+    #  把这 6000+ 个 live 视频误判成新文件重处理。
+    cur_rels = exist_store.rels() | {
+        str(x) for x in (exist_store.strings.get("liveVideos") or []) if x
+    }
+    cache = {nk: v for k, v in cache.items()
+             if (nk := _canon_rel(str(k), moves_map)) in cur_rels}
+    raw_cache = {nk: v for k, v in raw_cache.items()
+                 if (nk := _canon_rel(str(k), moves_map)) in cur_rels}
 
     def alloc_id() -> int:
         i = 0
@@ -1874,6 +2239,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     bar2.done()
 
+    # 导入完成、新索引已落盘：折叠 moves 链并按指纹归一历史 rel，成功后备份并清空 moves
+    _normalize_rels_after_import(source, data_dir, recycle_dir, strings)
+
     # 更新缓存：用 all_records（含被合并的动态图视频），否则它们每次都会被当成新文件重处理。
     for r in all_records:
         st = source / r["rel"]
@@ -1926,6 +2294,33 @@ def main(argv: list[str] | None = None) -> int:
         print("  已跳过自动启动服务（--no-serve）")
     print()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """入口：全程持有跨进程索引锁，与 serve.py 管理操作互斥。"""
+    here = Path(__file__).resolve().parent
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default=str(here / "config.json"))
+    pre.add_argument("--source", default=None)
+    known, _ = pre.parse_known_args(argv)
+    cfg_path = Path(known.config).resolve()
+    try:
+        data_dir = resolve_paths(cfg_path, load_config(cfg_path), known.source)["data_dir"]
+    except Exception:  # noqa: BLE001
+        data_dir = cfg_path.parent / ".albumdata"
+    lock = IndexLock(data_dir)
+    # 父进程刚释放锁、子进程接力的启动宽限（最长 10s）
+    for _ in range(100):
+        if lock.acquire():
+            break
+        time.sleep(0.1)
+    else:
+        print("  [error] 索引正被其他管理操作占用，请稍后重试")
+        return 3
+    try:
+        return _generate_main(argv)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

@@ -49,7 +49,8 @@ TOP = "TimeEcho"
 
 # Linux/设备端白名单：只放静态服务运行所需文件（不含模型、exe、生成期脚本）
 LINUX_TOP_FILES = (
-    "serve.py", "config.example.json", "tags.json",
+    "serve.py", "index_lock.py", "index_store.py",
+    "config.example.json", "tags.json",
     "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md",
 )
 LINUX_DIRS = ("deploy/linux", "site")

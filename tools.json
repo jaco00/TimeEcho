@@ -63,7 +63,7 @@
       "path": "",
       "category": "video",
       "priority": 1,
-      "format": [".mp4", ".mov", ".wmv", ".avi", ".mkv"],
+      "format": [".mp4", ".mov", ".m4v", ".webm", ".wmv", ".avi", ".mkv"],
 
       "modes": {
 

@@ -72,11 +72,30 @@ def human_speed(bps: float) -> str:
     return f"{bps/1024:.0f} KB/s"
 
 
-def build_plan(index_url: str) -> list[dict]:
+def venv_python(here: Path) -> Path:
+    """分类依赖装在项目自己的 .venv 里，不污染系统 Python、也不依赖外部目录。"""
+    return here / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def ensure_venv(here: Path) -> Path:
+    """确保项目内 .venv 存在，返回其解释器路径。"""
+    py = venv_python(here)
+    if py.is_file():
+        return py
+    if sys.version_info >= (3, 14):
+        raise RuntimeError(
+            "onnxruntime 尚无 Python 3.14+ 的 wheel；请用 Python 3.10–3.13 启动服务后重试安装依赖")
+    subprocess.run([sys.executable, "-m", "venv", str(here / ".venv")], check=True, timeout=300)
+    if not py.is_file():
+        raise RuntimeError("创建项目内 .venv 失败")
+    return py
+
+
+def build_plan(index_url: str, py: Path) -> list[dict]:
     """用 pip 生成安装计划，返回 [{name, version, url, filename}]。"""
     with tempfile.TemporaryDirectory() as td:
         report = Path(td) / "report.json"
-        cmd = [sys.executable, "-m", "pip", "install", "--dry-run",
+        cmd = [str(py), "-m", "pip", "install", "--dry-run",
                "--quiet", "--report", str(report)]
         if index_url:
             cmd += ["--index-url", index_url]
@@ -146,7 +165,8 @@ def main() -> int:
     emit(events, "stage", stage="生成安装计划")
 
     try:
-        plan = build_plan(args.index_url)
+        py = ensure_venv(here)
+        plan = build_plan(args.index_url, py)
     except Exception as exc:
         msg = f"生成安装计划失败：{exc}"
         write_status(status_path, state="error", stage="失败", message=msg,
@@ -197,7 +217,7 @@ def main() -> int:
     write_status(status_path, stage="安装依赖", current="", file_percent=100,
                  speed=0, message="正在安装…", percent=100)
     emit(events, "stage", stage="安装依赖")
-    cmd = [sys.executable, "-m", "pip", "install", "--no-index",
+    cmd = [str(py), "-m", "pip", "install", "--no-index",
            "--find-links", str(cache)] + PKGS
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
@@ -218,7 +238,7 @@ def main() -> int:
 
     # 校验
     probe = subprocess.run(
-        [sys.executable, "-c", "import numpy,PIL,onnxruntime,tokenizers; print('ok')"],
+        [str(py), "-c", "import numpy,PIL,onnxruntime,tokenizers; print('ok')"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if probe.returncode != 0:
         msg = "安装后校验失败：" + probe.stdout.decode("utf-8", "replace")[-500:]

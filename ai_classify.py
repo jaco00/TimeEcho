@@ -193,13 +193,13 @@ def main() -> int:
     else:
         candidates = [
             HERE / "models" / "siglip2-b16",
-            Path("D:/ImageClassifier/models/siglip2-b16"),
+            HERE.parent / "ImageClassifier" / "models" / "siglip2-b16",
         ]
         model_dir = next((c for c in candidates if (c / "meta.json").is_file()), candidates[0])
 
     if not (model_dir / "meta.json").is_file():
-        msg = (f"模型不存在：{model_dir}。请先在 D:/ImageClassifier 运行 restore.bat "
-               f"恢复模型，或用 --model-dir 指定模型目录。")
+        msg = (f"模型不存在：{model_dir}。请先在程序目录同级的 ImageClassifier 恢复模型，"
+               f"或用 --model-dir 指定模型目录。")
         status("error", "模型缺失", message=msg, failed=1)
         print(f"[错误] {msg}", file=sys.stderr)
         return 3

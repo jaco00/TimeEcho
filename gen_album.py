@@ -2095,7 +2095,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
           f" · ffprobe {'可用' if ffprobe else '缺失'}\n")
 
     # 相册识别：albums/<名称>/... -> albumId
-    album_root_name = Path(cfg.get("album", {}).get("root", "05.photo/albums")).name
+    album_root_name = Path(cfg.get("album", {}).get("root", "albums")).name
     albums: list[dict] = [{"id": 0, "name": "", "coverId": 0, "count": 0}]
     album_index: dict[str, int] = {}
     albums_dir = source / album_root_name

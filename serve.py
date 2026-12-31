@@ -450,11 +450,11 @@ def _transcode_paths(target: Path) -> tuple[Path, Path, Path]:
 
 
 def _classify_python(here: Path) -> tuple[str, bool]:
-    """分类脚本用的解释器：优先 ImageClassifier 的 venv（有 onnxruntime），否则系统 python。
+    """分类脚本用的解释器：优先程序目录同级的 ImageClassifier venv（有 onnxruntime），否则系统 python。
 
     返回 (解释器路径, 是否具备依赖)。依赖检查只探测 import，不启动模型。
     """
-    venv = Path("D:/ImageClassifier/.venv/Scripts/python.exe")
+    venv = here.parent / "ImageClassifier" / ".venv" / "Scripts" / "python.exe"
     exe = str(venv) if venv.is_file() else sys.executable
     ready = False
     try:

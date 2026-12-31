@@ -10,7 +10,10 @@
   TimeEcho:Version    = "1"
   TimeEcho:SourceFormat = "HEIC"
   TimeEcho:SourceSize = 12582912
-直接用纯 Python 操作 ISOBMFF 盒子追加 XMP item，**不重新编码像素**，
+可选（传入 source_hash 时）：
+  TimeEcho:Hash = <BLAKE3 四段采样，64 hex>
+  TimeEcho:HashAlgorithm = "blake3-sample-v1-25-50-75-90-16384"
+直接用纯 Python 操作 ISOBMFF 盒子追加/覆盖 XMP item，**不重新编码像素**，
 画质/字节级保持原样，也不需要额外安装 exiftool。
 
 视频由 ffmpeg -metadata 写入同名 TimeEcho:* 标签（MP4 udta 自定义原子），
@@ -28,9 +31,13 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
+import blake3_sample as _b3
+
 MARK_VERSION = "1"
 XMP_NS = "https://timeecho.app/xmp/1/"
-FIELD_NAMES = ("Transcoded", "Profile", "Version", "SourceFormat", "SourceSize")
+HASH_ALGORITHM = _b3.HASH_ALGORITHM
+FIELD_NAMES = ("Transcoded", "Profile", "Version", "SourceFormat", "SourceSize",
+               "Hash", "HashAlgorithm")
 
 # 浏览器可直接显示的目标格式；只有「格式可显示 + 标记为真」才允许跳过转码
 DISPLAY_IMAGE_EXT = frozenset({".avif", ".webp", ".jpg", ".jpeg", ".png"})
@@ -111,7 +118,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 # ---------------------------------------------------------------- XMP 内容
 
 def build_xmp(profile: str, source_format: str, source_size: int,
-              version: str = MARK_VERSION) -> bytes:
+              version: str = MARK_VERSION, source_hash: str = "") -> bytes:
     fields = {
         "Profile": profile or "",
         "Version": str(version),
@@ -119,6 +126,9 @@ def build_xmp(profile: str, source_format: str, source_size: int,
         "SourceSize": str(int(source_size or 0)),
         "Transcoded": "true",
     }
+    if source_hash:
+        fields["Hash"] = str(source_hash)
+        fields["HashAlgorithm"] = HASH_ALGORITHM
     desc = "".join(
         f"\n   <TimeEcho:{k}>{_xml_escape(v)}</TimeEcho:{k}>"
         for k, v in fields.items())
@@ -135,22 +145,42 @@ def build_xmp(profile: str, source_format: str, source_size: int,
 
 
 def parse_xmp_fields(blob: bytes | str) -> dict[str, str]:
+    """用标准 XML 解析器读取 XMP 里的 <TimeEcho:*> 字段。"""
+    import xml.etree.ElementTree as ET
     text = blob.decode("utf-8", "replace") if isinstance(blob, bytes) else blob
-    return {m.group(1): m.group(2).strip() for m in _FIELD_RE.finditer(text)}
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return {}
+    out: dict[str, str] = {}
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag in FIELD_NAMES and el.text is not None:
+            out[tag] = el.text.strip()
+    return out
 
 
 def read_image_fields(path: Path | str) -> dict[str, str]:
-    """只读文件头/尾各 96KB 找 XMP（avifenc 放头部，本模块追加在尾部）。"""
+    """用 Pillow 读取图片的 XMP 包，再交给 XML 解析器取 TimeEcho 字段。"""
     try:
-        with open(path, "rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            n = min(96 * 1024, size)
-            head = fh.read(n)
-            fh.seek(max(0, size - 96 * 1024))
-            tail = fh.read(min(96 * 1024, size))
-        return {**parse_xmp_fields(head), **parse_xmp_fields(tail)}
-    except OSError:
+        from PIL import Image
+    except ImportError:
         return {}
+    try:
+        with Image.open(path) as im:
+            blob = im.info.get("xmp")
+            if blob:
+                return parse_xmp_fields(blob)
+            xmp = im.getxmp() if hasattr(im, "getxmp") else None
+            if xmp:
+                return {k: str(v).strip()
+                        for ns, fields in xmp.items()
+                        if "timeecho" in ns.lower()
+                        for k, v in (fields or {}).items()
+                        if k in FIELD_NAMES}
+    except Exception:  # noqa: BLE001
+        return {}
+    return {}
 
 
 def read_video_fields(path: Path | str, ffprobe_exe: str | Path = "") -> dict[str, str]:
@@ -184,22 +214,30 @@ def is_true(value: str | None) -> bool:
 
 def is_transcoded_displayable(path: Path | str, kind: str,
                               ffprobe_exe: str | Path = "") -> bool:
-    """核心判定：格式符合（能显示）且 TimeEcho:Transcoded=true -> 不再转码。"""
+    """核心判定：格式符合（能显示）且 TimeEcho:Transcoded=true -> 不再转码。
+
+    图片用 Pillow + XML 解析器，视频用 ffprobe 读取容器标签，均为正规元数据读取。
+    """
     if not is_displayable(path, kind):
         return False
     return is_true(read_fields(path, kind, ffprobe_exe).get("Transcoded"))
 
 
 def video_metadata_args(profile: str, source_format: str, source_size: int,
-                        version: str = MARK_VERSION) -> list[str]:
+                        version: str = MARK_VERSION,
+                        source_hash: str = "") -> list[str]:
     """ffmpeg 输出参数：写入 TimeEcho:* 自定义 metadata。"""
-    return [
+    args = [
         "-metadata", f"TimeEcho:Transcoded=true",
         "-metadata", f"TimeEcho:Profile={profile}",
         "-metadata", f"TimeEcho:Version={version}",
         "-metadata", f"TimeEcho:SourceFormat={source_format}",
         "-metadata", f"TimeEcho:SourceSize={int(source_size or 0)}",
     ]
+    if source_hash:
+        args += ["-metadata", f"TimeEcho:Hash={source_hash}",
+                 "-metadata", f"TimeEcho:HashAlgorithm={HASH_ALGORITHM}"]
+    return args
 
 
 # ---------------------------------------------------------------- ISOBMFF 解析
@@ -364,7 +402,8 @@ def _parse_pitm(data: bytes, pos: int, size: int, hdr: int) -> int:
 # ---------------------------------------------------------------- XMP 注入
 
 def stamp_avif_xmp(path: Path | str, profile: str, source_format: str,
-                   source_size: int, version: str = MARK_VERSION) -> bool:
+                   source_size: int, version: str = MARK_VERSION,
+                   source_hash: str = "") -> bool:
     """给 AVIF/HEIF 写入或更新 TimeEcho XMP；像素字节完全不变。
 
     返回 True 表示已写入，False 表示不是可识别的 ISOBMFF/AVIF（不改动文件）。
@@ -388,7 +427,7 @@ def stamp_avif_xmp(path: Path | str, profile: str, source_format: str,
         pitm = _parse_pitm(data, *by_type["pitm"]) if "pitm" in by_type else (
             iinf["infes"][0]["id"] if iinf["infes"] else 1)
 
-        xmp = build_xmp(profile, source_format, source_size, version)
+        xmp = build_xmp(profile, source_format, source_size, version, source_hash)
         xmp_item = next(
             (i for i in iinf["infes"]
              if i["type"] == "mime" and "rdf+xml" in i["content_type"].lower()),
@@ -398,6 +437,21 @@ def stamp_avif_xmp(path: Path | str, profile: str, source_format: str,
         new_id = xmp_item["id"] if (xmp_item and has_iloc) else (
             max([i["id"] for i in iinf["infes"]]
                 + [i["id"] for i in iloc["items"]] + [pitm]) + 1)
+
+        # 已有 XMP item 且新内容能放进原 extent：直接原位覆盖（右侧空格补齐），
+        # 不追加新 mdat、不改任何偏移，保证 --force / 补写 SourceHash 反复运行也不留孤儿包。
+        if not adding:
+            old = next((it for it in iloc["items"] if it["id"] == new_id), None)
+            if old and old["method"] == 0 and len(old["extents"]) == 1:
+                idx, off, ln = old["extents"][0]
+                abs_off = old["base"] + off
+                if (idx == 0 and abs_off >= 0 and ln >= len(xmp)
+                        and abs_off + ln <= len(data)
+                        and (b"<?xpacket begin" in data[abs_off:abs_off + min(ln, 128)]
+                             or b"<x:xmpmeta" in data[abs_off:abs_off + min(ln, 128)])):
+                    _atomic_write(path, data[:abs_off] + xmp + b" " * (ln - len(xmp))
+                                  + data[abs_off + ln:])
+                    return True
 
         if adding:
             id_sz = 2 if new_id <= 65535 else 4

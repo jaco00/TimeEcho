@@ -36,7 +36,7 @@ SKIP_DIRS = {
 }
 # 整文件排除（相对项目根）
 SKIP_FILES = {
-    "config.json", "serve_state.json", "admin.json",
+    "config.json", "timeecho.env", "admin.json",
     "make_demo_gif.py", "docs/images/timeecho-demo-30s.gif",
     "docs/images/timeecho-demo-30s.mp4",
 }
@@ -49,8 +49,9 @@ TOP = "TimeEcho"
 
 # Linux/设备端白名单：只放静态服务运行所需文件（不含模型、exe、生成期脚本）
 LINUX_TOP_FILES = (
-    "serve.py", "index_lock.py", "index_store.py",
-    "config.example.json", "tags.json",
+    "serve.py", "index_lock.py", "index_store.py", "blake3_sample.py",
+    "path_config.py", "backup_sync.py", "te_metadata.py",
+    "config.example.json", "timeecho.env.example", "tags.json",
     "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md",
 )
 LINUX_DIRS = ("deploy/linux", "site")
@@ -133,7 +134,7 @@ def build_zip(files, out: Path, override: dict, ffmpeg_src: Path | None) -> int:
             f"{TOP}/bin/vmaf.json", f"{TOP}/site/map.pmtiles",
             f"{TOP}/site/index.html", f"{TOP}/config.example.json"]
     missing = [m for m in must if m not in names]
-    leak = [n for n in names if n.endswith("/config.json") or n.endswith("/serve_state.json")
+    leak = [n for n in names if n.endswith("/config.json") or n.endswith("/timeecho.env")
             or n.endswith("/admin.json") or "/.cache/" in n or "/models/" in n
             or "/ffplay.exe" in n]
     print("关键文件缺失：", missing or "无")
@@ -169,7 +170,9 @@ def build_tar(files, out: Path) -> int:
         sh_modes = {n: oct(members[n].mode & 0o777) for n in names if n.endswith(".sh")}
         sh_crlf = [n for n, m in members.items()
                    if n.endswith(".sh") and b"\r\n" in tf.extractfile(m).read()]
-    must = [f"{TOP}/serve.py", f"{TOP}/config.example.json", f"{TOP}/tags.json",
+    must = [f"{TOP}/serve.py", f"{TOP}/path_config.py", f"{TOP}/backup_sync.py",
+            f"{TOP}/te_metadata.py", f"{TOP}/config.example.json",
+            f"{TOP}/timeecho.env.example", f"{TOP}/tags.json",
             f"{TOP}/site/index.html", f"{TOP}/site/map.pmtiles",
             f"{TOP}/site/i18n/zh.json", f"{TOP}/site/vendor/maplibre-gl.js",
             f"{TOP}/deploy/linux/install.sh", f"{TOP}/deploy/linux/run.sh",
@@ -181,7 +184,7 @@ def build_tar(files, out: Path) -> int:
             if n.endswith(forbidden) or "/bin/" in n or "/models/" in n
             or "/geo_data/" in n or "/.cache/" in n or "/.albumdata/" in n
             or "/deploy/openwrt/" in n
-            or n.endswith("/config.json") or n.endswith("/serve_state.json")
+            or n.endswith("/config.json") or n.endswith("/timeecho.env")
             or n.endswith("/admin.json")
             or n.endswith(("/gen_album.py", "/media_transcode.py", "/ai_classify.py",
                            "/install_runtime.py", "/download_model.py",

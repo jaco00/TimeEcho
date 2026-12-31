@@ -13,10 +13,13 @@ media_transcode.py —— D:\\media-transcode-main 的 Python 实现（全套命
        视频严格串行；不再判断 PowerShell 版本、不再要进程亲和性掩码 / Mutex /
        并行队列+串行队列两段式。subprocess 直接传 argv 列表，不用拼字符串和引号。
        结果统一回主线程汇总，日志也由主线程写，天然不需要锁。
-    3. 新增 selected_list.txt 过滤：列表每行是「源目录内的源文件相对路径」，
-       精确匹配（大小写、/ 与 \\ 不敏感）。
+    3. 列表过滤（--list-file）：列表第一列是「源目录内的源文件相对路径」，
+       精确匹配（大小写、/ 与 \\ 不敏感）；可选第二列是 album_rel，用于把产物
+       写到备份清单记录的相册路径（源文件移动后仍能还原相册结构）。
+       不再自动扫描源目录里的 selected_list.txt；
+       网页工具把 .albumdata 的 photo_list 转成列表文件后显式传入 --list-file。
          zip    -> 交互询问「按列表压缩 / 遍历全部」，默认按列表；
-         其它   -> 自动：有列表就用列表，没列表就全量（--mode list|all 可显式指定）。
+         其它   -> 自动：指定 --list-file 就用列表，否则全量（--mode list|all 可显式指定）。
     4. src 里【不压缩】的两类文件：
          压缩产物 .avif / VideoOutputExt（默认 .venc.mp4）；
          SkipExt 标记的跳过源片 x.skip.mp4 / x.av1.mkv / x.h265.mov ...
@@ -93,12 +96,12 @@ media_transcode.py —— D:\\media-transcode-main 的 Python 实现（全套命
 示例
     media.bat zip "E:\\手机相册"
     media.bat img "E:\\手机相册"
-    media.bat zip "E:\\05.raw_photos" "F:\\精选"       :: 按 selected_list.txt 压到 F:\\精选
-    media.bat all "E:\\05.raw_photos" "F:\\压缩库" --workers 8
+    media.bat zip "E:\\raw_photos" "F:\\精选"       :: 按 selected_list.txt 压到 F:\\精选
+    media.bat all "E:\\raw_photos" "F:\\压缩库" --workers 8
     media.bat comp "E:\\手机相册"
     media.bat clean "E:\\手机相册"
     media.bat clean "E:\\手机相册" "F:\\原始归档"
-    media.bat genlist "E:\\05.raw_photos" "F:\\精选"   :: 精选删过之后，把剩下的记回清单
+    media.bat genlist "E:\\raw_photos" "F:\\精选"   :: 精选删过之后，把剩下的记回清单
 """
 
 from __future__ import annotations
@@ -131,6 +134,7 @@ if hasattr(sys.stdout, "reconfigure"):
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+import blake3_sample as b3  # noqa: E402  统一原图采样指纹
 import te_metadata as tmd  # noqa: E402  转码产物的 TimeEcho 标记（图片 XMP / 视频 metadata）
 DEFAULT_BIN = Path(r"D:\media-transcode-main\bin")
 DEFAULT_LIST_NAME = "selected_list.txt"
@@ -1109,6 +1113,8 @@ class Task:
     size: int
     copy: bool = False          # True = 源已是压缩产物，直接原样复制，不调外部工具
     cmds: List[Cmd] = field(default_factory=list)
+    cmd_cfg: Optional["Config"] = None   # 延迟构建命令时使用的配置
+    probe_mark: bool = False             # 处理到本文件时才做 XMP/容器标记解析
 
 
 @dataclass
@@ -1159,11 +1165,67 @@ def load_selected_list(path: Optional[Path]) -> Optional[Set[str]]:
     return entries
 
 
+def load_rel_map(path: Optional[Path]) -> Dict[str, str]:
+    """读列表文件的【第二列】作为产物目标相对路径 album_rel（可选）。
+
+    第一列 source_rel 仍由 load_selected_list 负责过滤；第二列存在时，
+    产物按 album_rel 的目录与主体名输出，从而还原源文件移动前的相册结构。
+    """
+    if not path or not path.is_file():
+        return {}
+    out: Dict[str, str] = {}
+    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        for row in csv.reader(f):
+            if len(row) < 2:
+                continue
+            sr = norm_rel(row[0])
+            ar = row[1].strip()
+            if sr and ar and not ar.startswith("#"):
+                out[sr] = ar.replace("\\", "/")
+    return out
+
+
+_TARGET_VIDEO_TAILS = (".venc", ".h265", ".h264")
+
+
+def safe_rel_path(rel: str) -> Optional[Path]:
+    """把列表里的相对路径转成安全的 Path；拒绝绝对路径、盘符与 .. 越界。"""
+    s = str(rel or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.lstrip("/")
+    if not s or Path(s).is_absolute() or (":" in s.split("/")[0]):
+        return None
+    parts = [p for p in s.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    return Path(*parts)
+
+
+def out_rel_for_target(target_rel: str, kind: str, cfg: Config) -> Optional[Path]:
+    """按 album_rel 计算产物相对路径：保留目录与主体名，仅替换输出后缀。"""
+    p = safe_rel_path(target_rel)
+    if p is None:
+        return None
+    stem = p.stem
+    if kind == KIND_VIDEO:
+        while True:
+            low = stem.lower()
+            tail = next((t for t in _TARGET_VIDEO_TAILS if low.endswith(t)), None)
+            if not tail:
+                break
+            stem = stem[:-len(tail)]
+        suffix = cfg.video_ext
+    else:
+        suffix = cfg.image_ext
+    return p.with_name(stem + suffix)
+
+
 def choose_list_mode(list_path: Optional[Path], selected: Optional[Set[str]],
                      opts: argparse.Namespace) -> Tuple[str, Optional[Set[str]]]:
-    """zip 交互询问；其它命令自动：有列表用列表，没列表全量。--mode 可覆盖。"""
+    """zip 交互询问；其它命令自动：指定了 --list-file 用列表，否则全量。--mode 可覆盖。"""
     if selected is None:
-        print(f"未发现 {DEFAULT_LIST_NAME} -> 全量扫描")
+        print("未指定 --list-file -> 全量扫描")
         if opts.mode == "list":
             print(f"[警告] 指定了 --mode list，但没找到列表文件：{list_path}，已回退全量")
         return "all", None
@@ -1237,9 +1299,20 @@ def video_profile(cfg: Config, encoder: str) -> str:
         return f"hevc-{mode}"
 
 
+def source_hash_of(t: Task) -> str:
+    """原图 BLAKE3 四段采样指纹；源文件已不在时返回空串，不影响转码。"""
+    if getattr(t, "copy", False):
+        return ""
+    try:
+        return b3.sample_hash(t.src)
+    except OSError:
+        return ""
+
+
 def add_video_metadata(argv: List[str], t: Task, profile: str) -> List[str]:
     """把 TimeEcho:* 自定义 metadata 插到 ffmpeg 输出文件名之前。"""
-    args = tmd.video_metadata_args(profile, t.ext.lstrip(".").upper(), t.size)
+    args = tmd.video_metadata_args(profile, t.ext.lstrip(".").upper(), t.size,
+                                   source_hash=source_hash_of(t))
     return list(argv[:-1]) + args + list(argv[-1:])
 
 
@@ -1264,6 +1337,13 @@ def cmds_for(t: Task, cfg: Config) -> List[Cmd]:
     return out
 
 
+def ensure_cmds(t: Task) -> List[Cmd]:
+    """真正要执行/预览某条任务时才构建命令（含视频 BLAKE3 采样哈希）。"""
+    if not t.cmds and t.cmd_cfg is not None:
+        t.cmds = cmds_for(t, t.cmd_cfg)
+    return t.cmds
+
+
 def refresh_task_cmds(tasks: Sequence[Task], cfg: Config) -> None:
     """参数改动后重算所有任务的命令，不用重新扫描文件（src/dst/tmp 已确定）。"""
     for t in tasks:
@@ -1272,15 +1352,19 @@ def refresh_task_cmds(tasks: Sequence[Task], cfg: Config) -> None:
 
 
 def build_task(p: Path, src_root: Path, dst_root: Optional[Path],
-               kind: str, cfg: Config) -> Task:
-    rel = str(p.relative_to(src_root))
+               kind: str, cfg: Config, target_rel: Optional[str] = None,
+               rel: Optional[str] = None,
+               probe_mark: bool = False) -> Optional[Task]:
+    rel = rel if rel is not None else str(p.relative_to(src_root))
     ext = p.suffix.lower()
-    dst = out_path(src_root, dst_root, rel, kind, cfg)
+    key = ext if kind == KIND_IMAGE else f"{ext}_{cfg.encoder}"
+    if not cfg.command_map.get(key):
+        return None
+    out_rel = out_rel_for_target(target_rel, kind, cfg) if target_rel else None
+    dst = (dst_root or src_root) / out_rel if out_rel else out_path(src_root, dst_root, rel, kind, cfg)
     tmp = dst.with_name(dst.name + ".tmp")
-    t = Task(src=p, rel=rel, kind=kind, ext=ext, dst=dst, tmp=tmp,
-             size=p.stat().st_size, cmds=[])
-    t.cmds = cmds_for(t, cfg)
-    return t
+    return Task(src=p, rel=rel, kind=kind, ext=ext, dst=dst, tmp=tmp,
+                size=p.stat().st_size, cmd_cfg=cfg, probe_mark=probe_mark)
 
 
 class ScanSpinner:
@@ -1306,10 +1390,12 @@ class ScanSpinner:
 
 
 def build_copy_task(p: Path, src_root: Path, dst_root: Path,
-                    kind: str) -> Task:
+                    kind: str, target_rel: Optional[str] = None,
+                    rel: Optional[str] = None) -> Task:
     """src 里的文件本身已经是压缩产物：原样复制到 dst，保持相对目录与文件名。"""
-    rel = str(p.relative_to(src_root))
-    dst = dst_root / rel
+    rel = rel if rel is not None else str(p.relative_to(src_root))
+    out_rel = safe_rel_path(target_rel) if target_rel else None
+    dst = dst_root / out_rel if out_rel else dst_root / rel
     return Task(src=p, rel=rel, kind=kind, ext=p.suffix.lower(), dst=dst,
                 tmp=dst.with_name(dst.name + ".tmp"),
                 size=p.stat().st_size, copy=True, cmds=[])
@@ -1319,7 +1405,8 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
                mode: str, include_dirs: Set[str], ext_filter: Set[str],
                selected: Optional[Set[str]], overwrite: bool,
                limit: int, video_suffixes: Sequence[str],
-               progress_cb=None) -> Scan:
+               progress_cb=None,
+               rel_map: Optional[Dict[str, str]] = None) -> Scan:
     tasks: List[Task] = []
     all_rels: Set[str] = set()
     n_trans = n_marked = n_exist = n_kind = n_copy = 0
@@ -1330,6 +1417,7 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
             break                     # 只读扫描，中断后交给 cmd_compress 收尾
         rel = str(p.relative_to(src))
         nrel = norm_rel(rel)
+        mapped = rel_map.get(nrel) if rel_map else None
         all_rels.add(nrel)
         total += 1
         if progress_cb and total % 50 == 0:
@@ -1337,6 +1425,9 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
 
         parts = Path(rel).parts
         if include_dirs and (len(parts) < 2 or parts[0].casefold() not in include_dirs):
+            continue
+        # 列表模式下先过滤：不在列表里的文件不必做任何产物探测/元数据检查。
+        if selected is not None and nrel not in selected:
             continue
 
         name = p.name.lower()
@@ -1349,19 +1440,11 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
         skip_video = (not ckind and is_skip_video(
             p.name, cfg.skip_markers, SKIP_VIDEO_CONTAINERS))
         # 格式可显示（浏览器能直接打开）且带 TimeEcho:Transcoded=true 的产物，
-        # 即使后缀不是 .avif/.venc.mp4，也不再重复转码。
-        marker_ok = False
-        hint = ""
-        if not ckind and not skip_video:
-            if ext in tmd.DISPLAY_IMAGE_EXT:
-                hint = "image"
-            elif ext in tmd.DISPLAY_VIDEO_EXT:
-                hint = "video"
-            if hint:
-                probe = cfg.resolve_exe("ffprobe") if hint == "video" else ""
-                marker_ok = tmd.is_transcoded_displayable(p, hint, probe)
-        if ckind or skip_video or marker_ok:
-            kind = ckind or (KIND_VIDEO if hint == "video" else KIND_IMAGE if marker_ok else KIND_VIDEO)
+        # 即使后缀不是 .avif/.venc.mp4 也不再重复转码。
+        # 这种 XMP / 容器标签解析延迟到 run_task 处理到该文件时才做，
+        # 扫描阶段只读文件名与 stat，保证预处理极短。
+        if ckind or skip_video:
+            kind = ckind or KIND_VIDEO
             if ext_filter and ext not in ext_filter:
                 continue
             if mode == KIND_IMAGE and kind != KIND_IMAGE:
@@ -1379,7 +1462,7 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
                 else:
                     n_trans += 1
                 continue
-            t = build_copy_task(p, src, dst_root, kind)
+            t = build_copy_task(p, src, dst_root, kind, mapped, rel)
             if not overwrite and t.dst.exists() and t.dst.stat().st_size > 0:
                 n_exist += 1
                 continue
@@ -1410,8 +1493,10 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
         if selected is not None and nrel not in selected:
             continue
 
-        t = build_task(p, src, dst_root, kind, cfg)
-        if not t.cmds:
+        probe_mark = (not ckind and not skip_video
+                      and (ext in tmd.DISPLAY_IMAGE_EXT or ext in tmd.DISPLAY_VIDEO_EXT))
+        t = build_task(p, src, dst_root, kind, cfg, mapped, rel, probe_mark)
+        if t is None:
             continue
         if not overwrite and t.dst.exists() and t.dst.stat().st_size > 0:
             n_exist += 1
@@ -1421,7 +1506,7 @@ def scan_tasks(src: Path, dst_root: Optional[Path], cfg: Config,
             break
 
     missing = sorted(selected - all_rels) if selected else []
-    desc = ("按 selected_list.txt 过滤" if selected is not None else "全量扫描")
+    desc = ("按指定列表过滤" if selected is not None else "全量扫描")
     return Scan(tasks=tasks, total_files=total, skipped_transcoded=n_trans,
                 skipped_marked=n_marked, skipped_existing=n_exist,
                 skipped_kind=n_kind, copy_count=n_copy,
@@ -1514,6 +1599,21 @@ def run_task(t: Task, opts: argparse.Namespace) -> Result:
 
     if STOP.is_set():
         return cancelled(not_started=True)
+    # 处理到本文件时才做 XMP / 容器元数据解析：若已是 TimeEcho 转码产物，
+    # 则按原样复制处理（同目录则跳过），不进入转码与命令构建流程。
+    if t.probe_mark:
+        try:
+            hint = "image" if t.kind == KIND_IMAGE else "video"
+            cfg = getattr(opts, "cfg", None)
+            probe = cfg.resolve_exe("ffprobe") if hint == "video" and cfg else ""
+            if tmd.is_transcoded_displayable(t.src, hint, probe):
+                if t.dst == t.src:
+                    return Result(task=t, ok=True, tool="skip",
+                                  note="源已是压缩产物，同目录跳过")
+                return run_copy_task(t, opts)
+        except Exception:  # noqa: BLE001
+            pass
+    ensure_cmds(t)
     if opts.dry_run:
         return Result(task=t, ok=True, dry=True,
                       tool=t.cmds[0].tool if t.cmds else "")
@@ -1585,7 +1685,8 @@ def run_task(t: Task, opts: argparse.Namespace) -> Result:
                     try:
                         tmd.stamp_avif_xmp(
                             t.dst, image_profile(cfg, cmd.tool),
-                            t.ext.lstrip(".").upper(), t.size)
+                            t.ext.lstrip(".").upper(), t.size,
+                            source_hash=source_hash_of(t))
                     except Exception:  # noqa: BLE001
                         pass
                 return Result(task=t, ok=True, tool=cmd.tool, new_size=new_size,
@@ -1857,6 +1958,16 @@ class JsonlProgress:
         self.status_path = status_path
         jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         jsonl_path.write_text("", encoding="utf-8")
+        # album_manifest.jsonl 写在目标输出目录（压缩文件所在目录），供备份校验工具
+        # 在 EXIF 缺失时作为独立匹配链路；每行对应一个成功转码的产物。
+        self.dst_root = jsonl_path.parent.parent
+        self.manifest_path = self.dst_root / "album_manifest.jsonl"
+        self.manifest_fh = None
+        try:
+            self.dst_root.mkdir(parents=True, exist_ok=True)
+            self.manifest_fh = self.manifest_path.open("a", encoding="utf-8")
+        except OSError:
+            self.manifest_fh = None
         self.lock = threading.Lock()
         self.start_t = time.time()
         self.total = 0
@@ -1952,6 +2063,24 @@ class JsonlProgress:
                     tool=r.tool, src_bytes=r.task.size, out_bytes=r.new_size,
                     ratio=round(pct, 2), saved=max(0, r.task.size - r.new_size),
                     elapsed=round(r.elapsed, 2), error=r.error[:400] if r.error else "")
+        if self.manifest_fh and r.ok and not r.cancelled:
+            try:
+                album_rel = relstr(r.task.dst, self.dst_root)
+                rec = {
+                    "version": 1,
+                    "album_rel": album_rel,
+                    "source_rel": norm_rel(r.task.rel),
+                    "source_size": r.task.size,
+                    "source_hash": source_hash_of(r.task),
+                    "source_ext": r.task.ext,
+                    "out_size": r.new_size,
+                    "tool": r.tool,
+                    "ts": round(time.time(), 3),
+                }
+                self.manifest_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self.manifest_fh.flush()
+            except (OSError, ValueError):
+                pass
 
     def video_start(self, name: str, duration: float) -> None:
         self.current = {"name": name, "pct": 0.0 if duration else None,
@@ -1974,6 +2103,12 @@ class JsonlProgress:
         self.current = {}
 
     def finish(self, rc: int, message: str = "") -> None:
+        if self.manifest_fh:
+            try:
+                self.manifest_fh.close()
+            except OSError:
+                pass
+            self.manifest_fh = None
         if rc == 0 or rc == 130:
             self.state = "cancelled" if rc == 130 else "done"
         else:
@@ -2438,7 +2573,7 @@ def collect_param_specs(cfg: Config,
         if t.copy:
             continue
         mode = "default" if t.kind == KIND_IMAGE else cfg.encoder
-        for c in t.cmds:
+        for c in ensure_cmds(t):
             used.add((c.tool, mode))
     order = {name: i for i, name in enumerate(cfg.tools)}
     specs: List[ParamSpec] = []
@@ -2657,11 +2792,14 @@ def cmd_compress(opts: argparse.Namespace, cfg: Config) -> int:
         ext_filter = parse_ext_filter(ask(
             "请输入要处理的文件后缀（如 .jpg,.mov，留空=不过滤）： ", "", opts.yes))
 
-    list_path = opts.list_file or (src / DEFAULT_LIST_NAME)
+    # 不再自动从源目录找 selected_list.txt；列表只来自显式 --list-file（.albumdata 的 photo_list）
+    list_path = opts.list_file
     selected = load_selected_list(list_path)
+    rel_map = load_rel_map(list_path)
     list_mode, selected = choose_list_mode(list_path, selected, opts)
     if list_mode == "all":
         selected = None
+        rel_map = {}
 
     print("\n" + "-" * 70)
     print(f"命令        : {opts.command}")
@@ -2673,7 +2811,8 @@ def cmd_compress(opts: argparse.Namespace, cfg: Config) -> int:
     print(f"处理类型    : {mode}")
     print(f"编码器      : {cfg.encoder}")
     print(f"文件范围    : {'按列表' if selected is not None else '全量扫描'}"
-          + (f"（{len(selected)} 条）" if selected is not None else ""))
+          + (f"（{len(selected)} 条{('，其中 ' + str(len(rel_map)) + ' 条按 album_rel 输出') if rel_map else ''}）"
+             if selected is not None else ""))
     print(f"图片后缀    : {' '.join(sorted(cfg.image_exts))}")
     print(f"视频后缀    : {' '.join(sorted(cfg.video_exts))}")
     print(f"输出后缀    : 图片 {cfg.image_ext} ／ 视频 {cfg.video_ext}")
@@ -2690,7 +2829,7 @@ def cmd_compress(opts: argparse.Namespace, cfg: Config) -> int:
         cfg.video_ext, getattr(opts, "video_tag", None) or ())
     spinner = ScanSpinner(enabled=not opts.plain and not opts.dry_run)
     sc = scan_tasks(src, dst, cfg, mode, include_dirs, ext_filter,
-                    selected, overwrite, opts.limit, vsfx, spinner.tick)
+                    selected, overwrite, opts.limit, vsfx, spinner.tick, rel_map)
     spinner.done(sc.total_files)
     if STOP.is_set():
         announce_stop()
@@ -2726,7 +2865,7 @@ def cmd_compress(opts: argparse.Namespace, cfg: Config) -> int:
                 emit_detail_note(f"[复制] {t.rel} -> {t.dst}", opts)
                 continue
             emit_detail_note(f"[{t.kind}] {t.rel} -> {t.dst}", opts)
-            for c in t.cmds:
+            for c in ensure_cmds(t):
                 emit_detail_note(f"  [{c.tool}] {display_cmd(c.argv)}", opts)
 
     if opts.command == "zip":
@@ -3532,7 +3671,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=("auto", "list", "all"), default="auto",
                    help="按列表/全量；auto=zip 询问、其它命令自动")
     p.add_argument("--list-file", type=Path, default=None,
-                   help="列表文件，默认 <src>/selected_list.txt")
+                   help="列表文件：第1列 source_rel 过滤，可选第2列 album_rel 指定产物路径；"
+                        "不指定则全量扫描，不再自动读取源目录的 selected_list.txt")
     p.add_argument("--config", type=Path, default=HERE / "tools.json")
     p.add_argument("--bin", action="append", default=None, help="额外 exe 目录，可多次")
     p.add_argument("--no-default-bin", action="store_true",

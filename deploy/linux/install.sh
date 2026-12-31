@@ -211,7 +211,7 @@ esac
 
 # ---------- 6. 落盘路径并启动 ----------
 cd "$APP_DIR"
-"$PYTHON" serve.py --source "$ALBUM_DIR" --write-state || fail "写入 serve_state.json 失败"
+"$PYTHON" serve.py --source "$ALBUM_DIR" --write-env || fail "写入 timeecho.env 的 ALBUM_DIR 失败"
 
 case "$SM" in
     procd)

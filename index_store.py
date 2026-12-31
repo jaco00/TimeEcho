@@ -9,9 +9,12 @@
   * 其余所有业务文件（收藏/封面/moves/回收站/标签）一律存 rel，不含 id；
   * 三件套必须同批修改、按 strings -> exif -> layout.bin 顺序落盘，
     layout.bin 最后落盘作为提交点；批量操作只在内存中改完写一次。
+
+指纹算法统一走 blake3_sample（BLAKE3 四段采样，C 扩展可选、纯标准库兜底）。
 """
 from __future__ import annotations
 
+import blake3_sample as _b3
 import copy
 import hashlib
 import json
@@ -121,24 +124,19 @@ def atomic_write_json(path: Path, obj, separators=(",", ":"), indent=None) -> No
 
 
 def file_fingerprint(path: Path, sample: int = 256) -> list:
-    """size + 20% / 50% / 80% 采样 hash，用于区分同名新旧照片。
+    """size + BLAKE3 四段采样 hash（25/50/75/90% 各 16KB，64 hex）。
 
-    三段采样避开 EXIF 头部，只读 3 * 256B；小文件（<1KB）读全文件。
-    返回 [size, sha256_hex[:32]]。
+    与产物元数据 TimeEcho:Hash / TimeEcho:HashAlgorithm 以及
+    selected_list.txt 的 src_hash 完全一致。sample 参数仅保留向后兼容。
+    返回 [size, blake3_hex]。
     """
     p = Path(path)
-    size = p.stat().st_size
-    h = hashlib.sha256()
-    h.update(str(size).encode("ascii"))
-    with open(p, "rb") as fh:
-        if size < max(1024, sample * 3):
-            h.update(fh.read())
-        else:
-            for pct in (0.2, 0.5, 0.8):
-                pos = int(size * pct)
-                fh.seek(max(0, min(pos, size - sample)))
-                h.update(fh.read(sample))
-    return [size, h.hexdigest()[:32]]
+    return [p.stat().st_size, _b3.sample_hash(p)]
+
+
+def file_fingerprint_matches(stored_fp, path: Path) -> bool:
+    """比对持久化的 [size, hash] 与当前文件，兼容旧版三段 SHA-256 指纹。"""
+    return _b3.matches_fp(stored_fp, path)
 
 
 def meta_path(recycle_dir: Path, rel: str) -> Path:

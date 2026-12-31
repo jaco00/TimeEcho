@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261218a">
 <link rel="alternate icon" type="image/png" href="favicon-32.png?v=20261218a">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=20261218a">
-<link rel="stylesheet" href="style.css?v=20261229g">
+<link rel="stylesheet" href="style.css?v=20261231s">
 <link rel="stylesheet" href="vendor/maplibre-gl.css?v=20261219o">
 <script>try{if(localStorage.getItem('pa_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
 </head>
@@ -31,7 +31,7 @@
     <button class="tab disabled admin-only hidden" data-view="private" id="privateTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-private"/></svg><span data-i18n="Private">隐藏照片</span></button>
     <button class="tab disabled admin-only hidden" data-view="trash" id="trashTab" aria-disabled="true" title="需要管理密码" data-i18n-title="Admin password required"><svg class="tab-ico"><use href="#i-trash"/></svg><span data-i18n="Trash">回收站</span></button>
     <div class="group-title admin-only hidden" data-i18n="Tools">工具</div>
-    <button class="tab admin-only hidden" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Import Tool">相册导入工具</span></button>
+    <button class="tab admin-only hidden" data-view="import" id="importTab"><svg class="tab-ico"><use href="#i-tools"/></svg><span data-i18n="Album Generator Tool">相册生成工具</span></button>
     <button class="tab admin-only hidden" data-view="compress" id="compressTab"><svg class="tab-ico"><use href="#i-compress"/></svg><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span></button>
   </nav>
   <div class="side-foot">
@@ -58,6 +58,7 @@
 <div class="content">
 <header class="topbar">
   <input id="search" type="search" data-i18n="Search filenames / places / cameras" data-i18n-ph="Search filenames / places / cameras" placeholder="搜索文件名 / 地点 / 相机" autocomplete="off">
+  <div class="tools-tray" id="toolsTray">
   <div class="cap-tools" id="capTools">
     <button type="button" class="pill-toggle on" id="capToggle" aria-pressed="true"
             data-i18n="Photo wall caption toggle" data-i18n-title="Photo wall caption toggle" title="信息 · 显示 / 隐藏图片下方文字">
@@ -72,13 +73,15 @@
     <span class="pill-text" data-i18n="Dark Mode">黑夜模式</span>
     <span class="pill-switch" aria-hidden="true"><i></i></span>
   </button>
+  <span class="tray-sep" aria-hidden="true"></span>
   <div class="tools">
     <div class="zoom-tools" id="zoomTools">
       <span class="zoom-label" data-i18n="Zoom">缩放</span>
       <div class="zoom-seg" id="zoomSeg"></div>
     </div>
   </div>
-  <button type="button" class="admin-btn" id="adminBtn" data-i18n="Admin Mode" data-i18n-title="Admin Mode" title="管理模式">🔒 管理</button>
+  <span class="tray-sep" aria-hidden="true"></span>
+  <button type="button" class="admin-btn" id="adminBtn" data-i18n-title="Admin Mode" title="管理模式"><svg aria-hidden="true"><use href="#i-lock"/></svg><span class="admin-dot" aria-hidden="true"></span><span class="admin-label" data-i18n="Admin Mode">管理</span></button>
   <button type="button" class="lang-btn" id="langBtn" title="Switch to Chinese">CN</button>
   <div class="more-wrap hidden" id="albumMoreWrap">
     <button type="button" class="more-btn" id="albumMoreBtn" aria-haspopup="menu" aria-expanded="false"
@@ -117,6 +120,7 @@
       </button>
     </div>
   </div>
+  </div>
 </header>
 
 <!-- 管理模式登录 -->
@@ -152,38 +156,55 @@
 <input type="file" id="uploadFiles" class="hidden" multiple accept=".jpg,.jpeg,.jpe,.jfif,.png,.heic,.heif,.hif,.webp,.avif,.bmp,.tif,.tiff,.jxl,.jp2,.j2k,.jpx,.jpc,.jpm,.jpt,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.mp4,.mov,.m4v,.webm,.wmv,.avi,.mkv,image/*,video/*">
 <input type="file" id="uploadFolder" class="hidden" webkitdirectory directory multiple>
 
-<!-- 右下角紧凑上传进度 -->
-<div id="uploadHud" class="upload-hud hidden" role="status" aria-live="polite">
-  <div class="upload-hud-ring" id="uploadHudRing">
+<!-- 通用双环任务进度：上传 / 相册生成 / 批量压缩共用，离开工具页仍可见 -->
+<!-- 内环 = 按文件进度（30/100 这类 done/total）；外环 = 当前卡住的单个点（大文件 / 慢步骤的百分比） -->
+<div id="taskHud" class="task-hud hidden" role="status" aria-live="polite">
+  <div class="task-hud-ring" id="taskHudRing">
     <svg viewBox="0 0 96 96" aria-hidden="true">
-      <circle class="uh-track" cx="48" cy="48" r="38"/>
-      <circle class="uh-arc" id="uploadHudArc" cx="48" cy="48" r="38"
+      <circle class="th-track" cx="48" cy="48" r="38"/>
+      <circle class="th-arc" id="taskHudArc" cx="48" cy="48" r="38"
               stroke-dasharray="238.76" stroke-dashoffset="238.76" transform="rotate(-90 48 48)"/>
-      <circle class="uh-live-arc hidden" id="uploadHudLiveArc" cx="48" cy="48" r="44.5"
+      <circle class="th-live-track hidden" id="taskHudLiveTrack" cx="48" cy="48" r="44.5"/>
+      <circle class="th-live-arc hidden" id="taskHudLiveArc" cx="48" cy="48" r="44.5"
               stroke-dasharray="279.60" stroke-dashoffset="279.60" transform="rotate(-90 48 48)"/>
+      <circle class="th-live-spin hidden" id="taskHudLiveSpin" cx="48" cy="48" r="44.5"
+              stroke-dasharray="24 255.60" stroke-dashoffset="0"/>
     </svg>
-    <div class="upload-hud-center">
-      <span class="uh-label" data-i18n="Total progress">总进度</span>
-      <strong class="uh-stage-num" id="uploadHudStageNum">1/4</strong>
-      <span class="uh-stage-name" id="uploadHudStageName" data-i18n="Transcode">转码</span>
+    <div class="task-hud-center">
+      <span class="th-label" data-i18n="Total progress">总进度</span>
+      <strong class="th-num" id="taskHudNum">0/0</strong>
+      <span class="th-stage" id="taskHudStage" data-i18n="Preparing">准备中</span>
     </div>
   </div>
-  <span class="upload-hud-count" id="uploadHudCount">0/0 张</span>
-  <div class="uh-bar hidden" id="uploadHudBar"><span id="uploadHudBarFill"></span></div>
-  <button type="button" class="upload-hud-close" id="uploadHudClose" data-i18n-title="Close" title="关闭">×</button>
-  <div class="upload-hud-detail hidden" id="uploadHudDetail">
-    <div class="uh-row" data-st="0"><span class="uh-mark">✓</span><span data-i18n="Upload files">上传文件</span><em id="uhN0"></em></div>
-    <div class="uh-row" data-st="1"><span class="uh-mark">✓</span><span data-i18n="Transcode">转码</span><em id="uhN1"></em></div>
-    <div class="uh-live hidden" id="uploadHudLive">
-      <div class="uh-live-top"><span id="uploadHudLiveName"></span><em id="uploadHudLivePct"></em></div>
-      <div class="uh-live-bar"><span id="uploadHudLiveFill"></span></div>
+  <span class="task-hud-count" id="taskHudCount">0/0</span>
+  <button type="button" class="task-hud-close" id="taskHudClose" data-i18n-title="Close" title="关闭"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+  <div class="task-hud-detail hidden" id="taskHudDetail">
+    <div class="th-live hidden" id="taskHudLive">
+      <div class="th-live-top"><span id="taskHudLiveName"></span><em id="taskHudLivePct"></em></div>
+      <div class="th-live-bar"><span id="taskHudLiveFill"></span></div>
     </div>
-    <div class="uh-row" data-st="2"><span class="uh-mark">✓</span><span data-i18n="Thumbnails">缩略图</span><em id="uhN2"></em></div>
-    <div class="uh-row" data-st="3"><span class="uh-mark">✓</span><span data-i18n="Generate tags">生成tag</span><em id="uhN3"></em></div>
-    <div class="uh-row" data-st="4"><span class="uh-mark">✓</span><span data-i18n="Write index">写入索引</span><em id="uhN4"></em></div>
-    <div class="uh-foot" id="uploadHudFoot"></div>
+    <div class="th-steps" id="taskHudSteps"></div>
+    <div class="th-foot" id="taskHudFoot"></div>
+    <div class="th-actions hidden" id="taskHudActions">
+      <button type="button" class="danger" id="taskHudStop" data-i18n="Stop">停止</button>
+    </div>
   </div>
 </div>
+<!-- 点击任务进度 × 后留下的重开入口：小圆环 + 进度，点一下展开完整双环 -->
+<button type="button" id="taskHudReopen" class="task-hud-reopen hidden"
+        data-i18n-title="Show task progress" title="显示任务进度">
+  <svg viewBox="0 0 48 48" aria-hidden="true">
+    <circle class="thr-track" cx="24" cy="24" r="16"/>
+    <circle class="thr-arc" id="taskHudReopenArc" cx="24" cy="24" r="16"
+            stroke-dasharray="100.53" stroke-dashoffset="100.53" transform="rotate(-90 24 24)"/>
+    <circle class="thr-live-track hidden" id="taskHudReopenLiveTrack" cx="24" cy="24" r="21"/>
+    <circle class="thr-live-arc hidden" id="taskHudReopenLiveArc" cx="24" cy="24" r="21"
+            stroke-dasharray="131.95" stroke-dashoffset="131.95" transform="rotate(-90 24 24)"/>
+    <circle class="thr-spin hidden" id="taskHudReopenSpin" cx="24" cy="24" r="21"
+            stroke-dasharray="12 119.95"/>
+  </svg>
+  <span data-i18n="Progress">进度</span>
+</button>
 
 <!-- 目录浏览 -->
 <div id="dirModal" class="modal hidden" role="dialog" aria-modal="true">
@@ -191,7 +212,7 @@
   <div class="modal-card dir-modal-card">
     <h3 data-i18n="Select Source Folder">选择源目录</h3>
     <p data-i18n="Browse local folders, double-click to enter a subfolder, then click Select This Folder. Only folders are listed, no files.">浏览本机目录，双击进入子目录；选中后点「选择此目录」。只列目录，不显示文件。</p>
-    <input id="dirPathInput" type="text" data-i18n="Enter a path then press Enter, e.g. D:\05.raw_photos" data-i18n-ph="Enter a path then press Enter, e.g. D:\05.raw_photos" placeholder="输入路径后按回车，例如 D:\05.raw_photos" autocomplete="off" spellcheck="false">
+    <input id="dirPathInput" type="text" data-i18n="Enter a path then press Enter, e.g. D:\raw_photos" data-i18n-ph="Enter a path then press Enter, e.g. D:\raw_photos" placeholder="输入路径后按回车，例如 D:\raw_photos" autocomplete="off" spellcheck="false">
     <div id="dirMsg" class="modal-msg"></div>
     <div id="dirList" class="dir-list"><div class="dir-empty" data-i18n="Loading...">加载中…</div></div>
     <div id="dirCurrent" class="dir-current" data-i18n="Current: -">当前：—</div>
@@ -295,11 +316,11 @@
   <button type="button" id="selExit" class="ghost"><svg class="sel-ico"><use href="#i-logout"/></svg><span data-i18n="Exit Admin">退出管理</span></button>
 </div>
 
-<!-- 相册导入工具 -->
+<!-- 相册生成工具 -->
 <section id="importPanel" class="import-panel hidden">
   <div class="imp-head">
     <div>
-      <h2 data-i18n="Album Import Tool">相册导入工具</h2>
+      <h2 data-i18n="Album Generator Tool">相册生成工具</h2>
       <p data-i18n="Generate the thumbnails, index and other data the album needs; already-processed photos are skipped, only new ones are added.">生成相册需要的缩略图、索引等数据；处理过的照片会自动跳过，只补新增的。</p>
     </div>
     <span id="impBadge" class="imp-badge idle" data-i18n="Idle">待机</span>
@@ -388,11 +409,14 @@
 <section id="compressPanel" class="import-panel compress-panel hidden">
   <div class="imp-head">
     <div>
-      <h2 data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</h2>
+      <h2><span data-i18n="Batch Compress & Transcode Tool">批量压缩转码工具</span> <span id="cmpBadge" class="imp-badge idle" data-i18n="Ready">就绪</span></h2>
       <p data-i18n="Convert RAW and HEIC photos from your camera into smaller AVIF files, and videos into files ending in .venc.mp4. Below you can see how much space each file and the whole batch saved.">把相机里的 RAW、HEIC 照片批量转成体积更小的 AVIF，视频转成以 .venc.mp4 结尾的文件；下面能看到每个文件和整体省了多少空间。</p>
     </div>
-    <span id="cmpBadge" class="imp-badge idle" data-i18n="Ready">就绪</span>
+    <div class="imp-head-actions">
+      <button type="button" id="cmpBackupEntry" class="nav-btn" data-i18n="Backup & Restore">备份校验与恢复</button>
+    </div>
   </div>
+  <div id="compressMain">
   <div id="cmpNotice" class="imp-notice" data-i18n="Both source and output folders can be browsed or typed; output defaults to the album folder and normally needs no change. For compressing TV shows or courseware you can pick another folder. Images convert to AVIF first, then videos to venc.mp4; during video conversion both overall and per-video progress are shown. The task runs on the server machine and requires admin login.">源目录与输出目录都可浏览/输入；输出默认相册目录，一般无需修改，压缩电视剧/课件时可改成其他目录。图片先转 AVIF、视频后转 venc.mp4；视频转码时显示整体与单个视频进度。任务在服务端本机运行，需管理模式登录。</div>
 
   <div class="imp-grid">
@@ -401,7 +425,7 @@
       <label class="imp-field">
         <span data-i18n="Source Folder (where RAW files are - any path allowed)">源目录（RAW 所在目录 · 可输入任意路径）</span>
         <div class="imp-dir-row">
-          <input id="cmpSource" type="text" value="D:\05.raw_photos" data-i18n="e.g. D:\05.raw_photos or \\NAS\raw" data-i18n-ph="e.g. D:\05.raw_photos or \\NAS\raw" placeholder="例如 D:\05.raw_photos 或 \\NAS\raw" autocomplete="off" spellcheck="false">
+          <input id="cmpSource" type="text" value="" data-i18n="e.g. D:\raw_photos or \\NAS\raw" data-i18n-ph="e.g. D:\raw_photos or \\NAS\raw" placeholder="例如 D:\raw_photos 或 \\NAS\raw" autocomplete="off" spellcheck="false">
           <button type="button" id="cmpBrowse" class="dir-browse-btn" data-i18n="Browse local folders" data-i18n-title="Browse local folders" title="浏览本机目录">浏览…</button>
         </div>
       </label>
@@ -413,6 +437,7 @@
         </div>
         <div class="imp-hint" style="margin-top:6px" data-i18n="Defaults to the album folder; change it when compressing TV shows, courseware or other files that don't belong in the album.">默认写入相册目录；压缩电视剧、课件等不进相册的文件时改成自己的目录。</div>
         <div id="cmpTargetHint" class="imp-hint" style="margin-top:4px"></div>
+        <div id="cmpPhotoListHint" class="imp-hint bk-bad" style="margin-top:4px" hidden></div>
       </label>
       <div class="imp-row">
         <label class="imp-field">
@@ -441,7 +466,7 @@
         </label>
         <label class="imp-field">
           <span data-i18n="Encoding Speed">编码速度</span>
-          <select id="cmpSpeed"><option value="">默认(medium)</option></select>
+          <select id="cmpSpeed"><option value="" data-i18n="Default (medium)">默认(medium)</option></select>
         </label>
       </div>
       <div class="imp-row">
@@ -465,7 +490,7 @@
         </label>
       </div>
       <div class="imp-checks">
-        <label><input type="checkbox" checked disabled> <span data-i18n="Skip existing outputs">跳过已存在的产物</span></label>
+        <label><input type="checkbox" id="cmpSkipExisting" checked> <span data-i18n="Skip existing outputs">跳过已存在的产物</span></label>
         <label><input type="checkbox" id="cmpShowDetails"> <span data-i18n="Show executed commands">显示执行命令</span></label>
       </div>
       <div class="imp-actions">
@@ -555,6 +580,106 @@
       <pre id="cmpCmdLog"></pre>
     </div>
   </div>
+  </div>
+
+  <!-- 备份校验与恢复：从批量压缩工具页进入，校验相册↔源文件并生成文本备份包 -->
+  <section id="backupPanel" class="backup-panel hidden">
+    <div class="imp-head">
+      <div>
+        <h2><span data-i18n="Backup Verification & Restore">备份校验与恢复工具</span> <span id="bkBadge" class="imp-badge idle" data-i18n="Ready">就绪</span></h2>
+        <p data-i18n="Verify album files against RAW sources, sync moved source files, and export a small text-only backup for rebuilding the album.">校验相册文件与 RAW 源文件的对应关系，同步被移动过的源文件，并导出仅含文本数据的轻量备份包。</p>
+      </div>
+      <div class="imp-head-actions">
+        <button type="button" id="bkBack" class="nav-btn" data-i18n="Back to Compress">返回压缩工具</button>
+      </div>
+    </div>
+    <div class="imp-notice" data-i18n="Scan is read-only. Only files confirmed by hash and shown in the move list can be moved after your confirmation. Errors are listed in red and never moved. New compress runs write album_manifest.jsonl in the output folder.">扫描阶段只读。只有经 Hash 唯一确认、出现在移动列表中的文件，才会在你确认后移动；异常文件红色列出且不参与移动。新的批量压缩会在输出目录写入 album_manifest.jsonl。</div>
+
+    <div class="imp-grid bk-grid">
+      <div class="imp-card">
+        <h3 data-i18n="Verification Parameters">校验参数</h3>
+        <label class="imp-field">
+          <span data-i18n="RAW Source Folder (moves happen here)">RAW 源目录（源文件移动在此目录内执行）</span>
+          <div class="imp-dir-row">
+            <input id="bkSource" type="text" value="" data-i18n-ph="e.g. E:\raw_photos" placeholder="例如 E:\raw_photos" autocomplete="off" spellcheck="false">
+            <button type="button" id="bkBrowse" class="dir-browse-btn" data-i18n="Browse local folders" data-i18n-title="Browse local folders" title="浏览本机目录">浏览…</button>
+          </div>
+        </label>
+        <label class="imp-field" style="margin-top:12px">
+          <span data-i18n="Album Folder (read-only)">相册目录（只读）</span>
+          <input id="bkAlbum" type="text" readonly autocomplete="off" spellcheck="false">
+        </label>
+        <div class="imp-checks" style="margin-top:10px">
+          <label data-i18n-title="Quick mode: match directly when the album file and source file share the same relative path and the extension pair is a valid conversion; all remaining files use the full EXIF / manifest / hash logic" title="快速模式：源文件与压缩文件 rel 相同且后缀符合转换规则时直接匹配，其余文件仍走完整 EXIF / album_manifest / Hash 逻辑">
+            <input type="checkbox" id="bkQuick">
+            <span data-i18n="Quick verification (same rel + matching extensions)">快速校验（同 rel 且后缀符合）</span>
+          </label>
+        </div>
+        <div class="imp-hint" style="margin-top:4px" data-i18n="Quick hits skip EXIF and hash checks; unmatched files fall back to the full verification logic.">快速命中项跳过 EXIF 与指纹校验，其余自动回退完整校验逻辑。</div>
+        <div class="imp-actions">
+          <button type="button" id="bkScan" class="primary" data-i18n="Start Verification">开始校验</button>
+          <button type="button" id="bkCancel" class="danger" disabled data-i18n="Stop">停止</button>
+        </div>
+        <div id="bkMsg" class="imp-hint" hidden></div>
+        <div class="imp-hint" style="margin-top:10px" data-i18n="Progress is also shown in the floating dual-ring HUD.">同时可在右下角双环进度条查看进度。</div>
+      </div>
+
+      <div class="imp-card">
+        <h3 data-i18n="Verification Progress">校验进度</h3>
+        <div class="cmp-stats bk-stats">
+          <div><span data-i18n="Stage">阶段</span><strong id="bkStage" data-i18n="Idle">待机</strong></div>
+          <div><span data-i18n="Completed / Total">已完成 / 总数</span><strong id="bkDone">0 / 0</strong></div>
+          <div><span data-i18n="EXACT (same path)">完全匹配（同路径）</span><strong id="bkExact">0</strong></div>
+          <div><span data-i18n="MATCHED (need move)">确认匹配（需移动）</span><strong id="bkMatched">0</strong></div>
+          <div><span data-i18n="Errors">异常</span><strong id="bkErrStat" class="bk-bad">0</strong></div>
+          <div><span data-i18n="Elapsed">耗时</span><strong id="bkElapsed">—</strong></div>
+        </div>
+        <div class="imp-progress"><div id="bkBar" style="width:0%"></div></div>
+        <div class="imp-meta"><span id="bkDetail"></span><span id="bkCurrent"></span></div>
+        <div class="bk-export">
+          <h4 data-i18n="Backup Package (text only)">备份包导出（仅文本）</h4>
+          <div class="imp-hint" data-i18n="Backup contains only: photo_list_*.json, favorites.txt, cover.json, private.txt. No photos or thumbnails.">备份包仅含 photo_list_*.json、favorites.txt、cover.json、private.txt，不含照片与缩略图。</div>
+          <div class="imp-actions">
+            <button type="button" id="bkExport" class="ghost" disabled data-i18n="Generate Backup">生成备份包</button>
+            <a id="bkDownload" class="primary bk-download hidden" download data-i18n="Download Backup">下载备份包</a>
+          </div>
+          <div id="bkExportMsg" class="imp-hint" hidden></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="imp-card">
+      <h3><span data-i18n="Move List (confirmed matches only)">移动列表（仅确认匹配）</span> <span class="imp-count" id="bkMoveCount">0</span></h3>
+      <div class="imp-hint" data-i18n="Original path -> target path inside the RAW source folder. Review and confirm before any file is moved.">原始路径 → RAW 源目录内的目标路径；请核对后再确认移动。</div>
+      <div class="bk-table">
+        <div class="bk-row head">
+          <span class="bk-check"><input type="checkbox" id="bkSelectAll" checked></span>
+          <span data-i18n="Original Path">原始路径</span>
+          <span data-i18n="Target Path">目标路径</span>
+          <span data-i18n="Basis">匹配依据</span>
+          <span data-i18n="Target Exists">目标已存在</span>
+          <span data-i18n="Conflict">路径冲突</span>
+        </div>
+        <div id="bkMoveRows"><div class="imp-empty" data-i18n="Waiting for verification...">等待校验…</div></div>
+      </div>
+      <div class="imp-actions">
+        <button type="button" id="bkMoveConfirm" class="primary" disabled data-i18n="Confirm Move">确认移动选中文件</button>
+        <span id="bkMoveMsg" class="imp-hint"></span>
+      </div>
+    </div>
+
+    <div class="imp-card">
+      <h3><span data-i18n="Errors (never moved)">异常列表（不参与移动）</span> <span class="imp-count bk-bad" id="bkErrCount">0</span></h3>
+      <div class="bk-table">
+        <div class="bk-row head err">
+          <span data-i18n="Album File">相册文件</span>
+          <span data-i18n="Status">状态</span>
+          <span data-i18n="Detail">说明</span>
+        </div>
+        <div id="bkErrRows"><div class="imp-empty" data-i18n="Waiting for verification...">等待校验…</div></div>
+      </div>
+    </div>
+  </section>
 </section>
 
 <!-- 首次使用引导：没有 layout.bin / 索引时显示 -->
@@ -564,7 +689,7 @@
     <div>
       <p class="setup-eyebrow" data-i18n="First things first">先做这一步</p>
       <h1 data-i18n="Welcome to TimeEcho">欢迎使用 TimeEcho</h1>
-      <p class="setup-lead" data-i18n="No album data yet. Run the Album Import Tool on this Windows server to generate thumbnails, metadata and the index. The photo wall will appear automatically when it finishes.">还没有相册数据。请在这台 Windows 服务器上运行「相册导入工具」，生成缩略图、元数据和索引。完成后照片墙会自动显示。</p>
+      <p class="setup-lead" data-i18n="No album data yet. Run the Album Generator Tool on this Windows server to generate thumbnails, metadata and the index. The photo wall will appear automatically when it finishes.">还没有相册数据。请在这台 Windows 服务器上运行「相册生成工具」，生成缩略图、元数据和索引。完成后照片墙会自动显示。</p>
     </div>
   </div>
   <div id="setupNotice" class="setup-notice hidden"></div>
@@ -574,7 +699,7 @@
       <svg class="setup-card-ico"><use href="#i-tools"/></svg>
       <h2 data-i18n="Build album data">生成相册数据</h2>
       <p data-i18n="Generate thumbnails, EXIF/GPS and the index for all photos and videos in the album folder. Already processed files are skipped, so you can run it again after adding new photos.">为相册目录里的所有照片和视频生成缩略图、EXIF/GPS 和索引。已处理过的文件会自动跳过，添加新照片后可以再次运行。</p>
-      <button type="button" id="setupImportBtn" class="setup-btn primary" data-i18n="Open Album Import Tool">打开相册导入工具</button>
+      <button type="button" id="setupImportBtn" class="setup-btn primary" data-i18n="Open Album Generator Tool">打开相册生成工具</button>
     </article>
     <article class="setup-card">
       <span class="setup-num">2</span>
@@ -639,6 +764,11 @@
   </div>
   <div id="trashDirGrid" class="album-cover trash-dir-grid"></div>
 </section>
+<nav id="mapCellHead" class="map-cell-head hidden" aria-label="Map area navigation">
+  <button type="button" id="mapCellBack"><svg aria-hidden="true"><use href="#i-chevron-left"/></svg><span data-i18n="Back to map">返回地图</span></button>
+  <strong id="mapCellTitle"></strong>
+  <span id="mapCellCount"></span>
+</nav>
 <main id="stage" class="stage"></main>
 </div>
 
@@ -683,6 +813,8 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
   <symbol id="i-private" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
   <symbol id="i-unprivate" viewBox="0 0 24 24"><path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.2" r="1.1" fill="currentColor" stroke="none"/><path d="M12 15.8v2"/></symbol>
+  <symbol id="i-lock-open" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.8-1.3"/><circle cx="12" cy="15.2" r="1.1" fill="currentColor" stroke="none"/><path d="M12 15.8v2"/></symbol>
   <symbol id="i-forever" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M9.8 11l4.4 4.4M14.2 11l-4.4 4.4"/></symbol>
   <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4.5 11a7.5 7.5 0 1 1 2.2 5.3"/><path d="M4 5v6h6"/></symbol>
   <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M14 8l4 4-4 4M18 12H9"/></symbol>
@@ -719,6 +851,7 @@
       <button id="lbFav" class="lb-fav" data-i18n="Favorite" data-i18n-title="Favorite" title="收藏" data-i18n-aria="Favorite" aria-label="收藏"><svg aria-hidden="true"><use href="#i-heart"/></svg></button>
       <button id="lbPrivate" class="lb-ico hidden" data-i18n="Hide" data-i18n-title="Hide" title="隐藏" data-i18n-aria="Hide" aria-label="隐藏"><svg aria-hidden="true"><use href="#i-private"/></svg></button>
       <button id="lbTrash" class="lb-ico hidden" data-i18n="Move to trash" data-i18n-title="Move to trash" title="移入回收站" data-i18n-aria="Move to trash" aria-label="移入回收站"><svg aria-hidden="true"><use href="#i-trash"/></svg></button>
+      <button id="lbMapAll" class="lb-pill hidden" data-i18n-title="View all photos in this area" title="查看该区域全部照片"><svg aria-hidden="true"><use href="#i-albums"/></svg><span></span></button>
       <button id="lbClose" class="lb-ico" data-i18n="Close (Esc)" data-i18n-title="Close (Esc)" title="关闭 (Esc)" data-i18n-aria="Close (Esc)" aria-label="关闭 (Esc)"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
     </span>
   </div>
@@ -730,7 +863,7 @@
     </div>
     <aside id="infoPanel" class="info-panel hidden" data-i18n="Photo information" data-i18n-aria="Photo information" aria-label="照片信息">
       <div class="info-head">
-        <button id="infoBack" data-i18n="Collapse info (I)" data-i18n-title="Collapse info (I)" title="收起信息 (I)">›</button>
+        <button id="infoBack" data-i18n="Collapse info (I)" data-i18n-title="Collapse info (I)" title="收起信息 (I)"><svg aria-hidden="true"><use href="#i-chevron-left"/></svg></button>
         <h3 data-i18n="Information">信息</h3>
         <span id="infoLoading" class="info-loading hidden" data-i18n="Reading...">读取中…</span>
       </div>
@@ -786,12 +919,12 @@
     <button id="mapZoomOut">−</button>
     <span id="mapZoomLabel">z3</span>
   </div>
-  <div class="map-hint" data-i18n="Offline street basemap - drag/scroll/+/- to zoom - number in circle is photo count, click to view photos">离线街道底图 · 拖动/滚轮/加减号缩放 · 圆圈内为照片张数，点击看照片</div>
+  <div class="map-hint" data-i18n="Offline street basemap - drag/scroll/+/- to zoom - click a photo in the circle to enlarge, click the number to view all photos">离线街道底图 · 拖动/滚轮/加减号缩放 · 点圆圈内图片看大图，点数字看该区域全部照片</div>
 </div>
 
 <script src="vendor/maplibre-gl.js?v=20261219o"></script>
 <script src="vendor/pmtiles.js?v=20261219o"></script>
 <script src="i18n.js?v=20261229i"></script>
-<script src="app.js?v=20261229r"></script>
+<script src="app.js?v=20261231s"></script>
 </body>
 </html>

@@ -6,7 +6,7 @@
 
 ![TimeEcho 功能一览](docs/images/project-intro.png)
 
-> 功能界面一览：照片墙浏览、照片详情、批量压缩转码与相册导入。照片墙素材来自 Unsplash，其余为 TimeEcho 界面演示截图。
+> 功能界面一览：照片墙浏览、照片详情、批量压缩转码与相册生成。照片墙素材来自 Unsplash，其余为 TimeEcho 界面演示截图。
 
 > **Live Demo**: [Open TimeEcho Demo](https://jaco00.github.io/TimeEchoDemo/) — a static UI showcase with sample photos and no backend (favorites, admin mode, and web tools are unavailable).  
 > **在线预览**：[打开静态效果展示](https://jaco00.github.io/TimeEchoDemo/) — 纯静态效果展示（示例照片，无后端，收藏 / 管理 / 工具等写操作不可用）。
@@ -130,7 +130,7 @@ Tested with **70,000 photos**:
 
 - **管理模式**：密码登录（12 小时有效），多选照片 → 打包下载 ZIP / 移入回收站 / 恢复 / 设置相册封面。
 - **回收站**：移入时原图和缩略图一起搬进 `.albumdata/recyclebin`，可随时恢复，不误删。
-- **相册导入工具**：在网页里增量或完整重建索引与缩略图，无需回到命令行。
+- **相册生成工具**：在网页里增量或完整重建索引与缩略图，无需回到命令行。
 - **批量压缩转码工具**：RAW / HEIC 批量转 AVIF、视频转 VENC MP4，图片并发可调、显示压缩率。
 
 ---
@@ -166,12 +166,14 @@ cd TimeEcho
 python initalbum.py
 ```
 
+> **目录术语（全项目统一）**：`album_dir` 是 **TimeEcho 读取并展示的相册目录**（含照片产物、`.albumdata/`、`.cache/`；对应 `timeecho.env` 的 `ALBUM_DIR`）；`raw_dir` 是 **原始文件目录**（未压缩的 RAW 照片/视频，批量压缩的输入与备份校验的比对源；对应 `config.json` 的 `raw_source_dir`）。相对路径 `album_rel` 基于 `album_dir`，`source_rel` 基于 `raw_dir`，两者可以不同。详见 `ARCHITECTURE.md` §0。
+
 它会依次问你两件事：
 
-1. **相册目录** — 输入你自己的照片目录（例如 `E:\photoApp\photos`）。
+1. **相册目录（`album_dir`）** — 输入你自己的照片目录（例如 `E:\photoApp\photos`）。
 2. **管理密码** — 两次输入一致即写入相册目录的 `admin.json`；**直接回车则不设密码，同时关闭管理模式**（工具页也随之免密）。
 
-脚本会写入 `serve_state.json`、同步 `config.json` 的 `source_dir`、建好 `.albumdata/` 与 `.cache/` 骨架。**相册目录由此固定**，以后要换就重新运行本脚本。
+脚本会把 `ALBUM_DIR` 写入 `timeecho.env`（相册目录的唯一真相）；若项目目录里还没有 `config.json`，会自动从脱敏模板 `config.example.json` 生成一份，最后建好 `.albumdata/` 与 `.cache/` 骨架。**相册目录由此固定**，以后要换就直接改 `timeecho.env` 或重新运行本脚本（已有 `config.json` 不会被覆盖）。
 
 > 命令行 `gen_album.py --set-pwd` 只是旧版兼容，不建议再用。
 
@@ -188,11 +190,11 @@ python serve.py                     # 启动服务，默认端口 50002
 
 ### 页面为空时怎么办
 
-如果打开后照片墙是空的，页面会显示引导卡片，按提示到侧栏「工具 → 相册导入工具」点「开始导入」即可生成缩略图和索引。工具在服务端运行，导入完成后回到相册页会自动刷新，不用敲命令。
+如果打开后照片墙是空的，页面会显示引导卡片，按提示到侧栏「工具 → 相册生成工具」点「开始导入」即可生成缩略图和索引。工具在服务端运行，导入完成后回到相册页会自动刷新，不用敲命令。
 
 照片源、输出路径、尺寸、缩放档位等都在 `config.json` 里改，不用改代码。相册目录由服务端配置固定，网页工具页的目录框只读。
 
-数据写在照片源下，不会留在项目根：`.albumdata/` 存**持久化数据**（`delete.json` 回收站、`cover.json` 相册封面、`admin.json` 密码、`favorites.txt` 收藏、`recyclebin/` 原图与缩略图），**必须备份**；`.cache/` 存**可重建的派生数据**（`thumbnail/` 缩略图、`layout.bin` / `*.json`、`cache.json` 等），可由相册导入工具重新生成。详见 [ARCHITECTURE.md](ARCHITECTURE.md) §1。
+数据写在照片源下，不会留在项目根：`.albumdata/` 存**持久化数据**（`delete.json` 回收站、`cover.json` 相册封面、`admin.json` 密码、`favorites.txt` 收藏、`recyclebin/` 原图与缩略图），**必须备份**；`.cache/` 存**可重建的派生数据**（`thumbnail/` 缩略图、`layout.bin` / `*.json`、`cache.json` 等），可由相册生成工具重新生成。详见 [ARCHITECTURE.md](ARCHITECTURE.md) §1。
 
 ### 推荐目录结构 · Recommended directory structure
 
@@ -229,7 +231,7 @@ photos/                         相册根目录 · Album directory
 
 初始化时（`python initalbum.py`）就会提示设置管理密码：输入两次一致即写入相册目录的 `admin.json`，密码不会出现在命令行历史里；直接回车则跳过、关闭管理模式。如果需要单独重设密码，重新运行 `initalbum.py` 即可。
 
-把生成的 `admin.json` 随相册数据一起拷到展示端。页面顶栏点「🔒 管理」输入密码即可进入：
+把生成的 `admin.json` 随相册数据一起拷到展示端。页面顶栏点「管理」（合锁图标）输入密码即可进入：
 
 - 鼠标移到照片上出现勾选框，点击选中，Shift 连选，点日期标题的圆圈全选当天
 - 底部操作条可**打包下载**（ZIP，最多 500 张 / 4 GB）、**移入回收站**、**恢复**
@@ -241,9 +243,9 @@ photos/                         相册根目录 · Album directory
 
 ---
 
-## 相册导入工具（网页）
+## 相册生成工具（网页）
 
-侧栏「工具 → 相册导入工具」只在**服务端是 Windows** 时可点（路由器 / NAS 上置灰）。相册源目录为**只读**（由 `initalbum.py` 配置、服务端固定），只需选增量或完整重建、进程数，点「开始导入」：
+侧栏「工具 → 相册生成工具」只在**服务端是 Windows** 时可点（路由器 / NAS 上置灰）。相册源目录为**只读**（由 `initalbum.py` 配置、服务端固定），只需选增量或完整重建、进程数，点「开始导入」：
 
 - `serve.py` 启动本机 `gen_album.py --no-serve --source <已配置目录>`，自己继续监听 HTTP；不会像命令行那样重启服务。请求体里的 `source` 一律忽略，伪造 POST 也切不了目录。
 - 进度写进该目录的 `.cache/tools/import-status.json` 与 `import-progress.jsonl`，页面只在任务运行时轮询（约 0.8 秒），空闲不发送请求；「停止」终止进程组，已完成的部分下次增量会复用。
@@ -258,6 +260,7 @@ photos/                         相册根目录 · Album directory
 - 图片工具只保留两个：`avifenc`（jpg/jpeg/png）和 `magick`（HEIC/HEIF/JXL/JPX/JP2/TIFF/WebP/RAW 等）；两者的质量参数名和默认值都从 `tools.json` 读取，在页面分别可调。`avifenc --jobs` 固定为 1，并发只由页面「图片并发线程」经 `--workers` 控制，避免嵌套超订。视频编码器参数（CRF / QUALITY / QP / CQ）同样来自 `tools.json`，切换编码器自动更新。
 - 勾选「显示执行命令」后，每条实际命令会以 JSONL `note` 事件写到进度文件，页面在「处理明细」下方显示；纯命令行模式仍照常打印到 shell。
 - 脚本 `media_transcode.py` 也能单独在命令行用：`python media_transcode.py all <源> <目标> --yes`，默认输出 shell 进度条。网页调用额外加 `--quiet --progress-jsonl <path> --progress-status <path>`，关闭常规输出、只写结构化进度。
+- 用户主动放入 `.albumdata/photo_list*.json` 时，网页版每次启动批量压缩都会重新读取最新列表（优先 `photo_list.json`，其次取日期最新的 `photo_list_YYYYMMDD_HHMMSS.json`，损坏则顺延），只压缩 `source_rel` 列出的文件、按 `album_rel` 输出；页面提示会同步显示实际采用的文件列表。是否覆盖已有产物由「跳过已存在的产物」勾选框决定（默认勾选，跳过已存在产物；取消勾选才传 `--overwrite` 重新压缩）。没有列表时仍按全量扫描。
 - 状态写在相册目录 `.cache/tools/transcode-status.json` / `transcode-progress.jsonl`，重启服务后也会保留。任务在服务端独立进程运行，**关掉页面不会中断**；重开页面时用浏览器记住的上次任务标识认领它，已经跑完的会直接显示最终结果（含每个文件和压缩率），仍在跑的继续刷新进度。不认识且已结束的旧任务不会显示，避免误当成本次结果。「停止」终止进程组。输出目录可由管理态网页传入，但必须是服务端确实存在的目录，且不能与源目录相同；状态文件仍固定放相册目录，不跟着输出目录漂移。
 
 ---
@@ -272,7 +275,7 @@ photos/                         相册根目录 · Album directory
 然后：
 
 ```bash
-python3 serve.py --source /path/to/05.photo   # 首次告诉它相册目录（写入 serve_state.json）
+python3 serve.py --source /path/to/05.photo   # 同步 timeecho.env 的 ALBUM_DIR
 python3 serve.py                              # 之后直接启动，默认端口 50002
 ```
 
@@ -304,7 +307,7 @@ Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自�
 
 ## 发布到 GitHub 前
 
-仓库已提供脱敏的 `config.example.json`；首次使用复制为 `config.json` 并改成自己的路径。`.gitignore` 会忽略 `config.json`、`serve_state.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件、模型与 `serve_state.json` 都不入库。给终端用户分发时，用 `python build_release.py` 同时生成两个包：`TimeEcho-windows-x64.zip`（Windows 生成端，自带 `bin/` 工具 + `site/map.pmtiles`，解压即用）与 `TimeEcho-linux.tar.gz`（Linux/路由器展示端，仅 `serve.py` + `config.example.json` + `tags.json` + `site/` + `deploy/linux/`，不含 exe/DLL/模型/GeoNames，约 34 MB）。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
+仓库已提供脱敏的 `timeecho.env.example`（只填 `ALBUM_DIR`）与 `config.example.json`（行为参数，无真实个人路径）；Windows 端 `python initalbum.py` 会写入 `timeecho.env` 并按需从模板生成 `config.json`，Linux/路由器端 `deploy/linux/install.sh` 会写入 `timeecho.env` 并自动复制 `config.json`；也可以手工复制后修改。`.gitignore` 会忽略 `timeecho.env`、`config.json`、`admin.json`、`*.log`、`.albumdata/`、`.cache/`、`models/`、`bin/` 下的可执行文件、`site/maps/`、`site/maps.bak/` 等；`bin/vmaf.json` 是文本配置，作为例外保留入库。真实照片、地图原始瓦片、可执行文件与模型都不入库。给终端用户分发时，用 `python build_release.py` 同时生成两个包：`TimeEcho-windows-x64.zip`（Windows 生成端，自带 `bin/` 工具 + `site/map.pmtiles`，解压即用）与 `TimeEcho-linux.tar.gz`（Linux/路由器展示端，仅 `serve.py` + `config.example.json` + `tags.json` + `site/` + `deploy/linux/`，不含 exe/DLL/模型/GeoNames，约 34 MB）。离线运行需要的 `site/map.pmtiles` 和 `site/vendor/` 会保留。详见 [AGENTS.md](AGENTS.md) §11。
 
 发布包已接入 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 Actions → Build Release）即自动下载并校验 `ffmpeg.exe` / `ffprobe.exe`（不入库），打包 `TimeEcho-windows-x64.zip` 与 `TimeEcho-linux.tar.gz` 并创建 GitHub Release，无需在本地打包上传。本地仍可运行 `python build_release.py` 生成完全相同的两个包。
 

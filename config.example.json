@@ -1,14 +1,14 @@
 {
-  "_comment": "TimeEcho 配置示例。复制为 config.json 后改成自己的路径；路径用 / 或 \\ 均可，相对路径基于程序目录。",
+  "_comment": "TimeEcho 脱敏配置模板：只放行为参数（缩略图、缩放、转码等）。相册目录不在这里配置，而是写在 timeecho.env 的 ALBUM_DIR（由 python initalbum.py 交互填入，或复制 timeecho.env.example 修改）；程序目录自动取 config.json 所在目录。术语：album_dir = TimeEcho 读取并展示的目录（ALBUM_DIR），raw_dir = 原始文件目录（raw_source_dir）；详见 ARCHITECTURE.md §0。",
 
-  "project_root": ".",
-  "source_dir": "D:/photos/05.photo",
+  "raw_source_dir": "",
+  "_raw_source_dir_note": "raw_dir：原始文件目录（RAW 照片/视频）。最初为空；执行一次照片压缩或备份校验后，由服务端记录最后一次使用的目录，下次自动沿用，也可手工修改。",
 
   "output": {
-    "thumb_dir": "05.photo/.cache/thumbnail",
-    "data_dir": "05.photo/.albumdata",
-    "cache_dir": "05.photo/.cache",
-    "recyclebin_dir": "05.photo/.albumdata/recyclebin",
+    "thumb_dir": ".cache/thumbnail",
+    "data_dir": ".albumdata",
+    "cache_dir": ".cache",
+    "recyclebin_dir": ".albumdata/recyclebin",
     "site_dir": "site"
   },
 
@@ -70,11 +70,11 @@
   },
 
   "album": {
-    "root": "05.photo/albums",
-    "_note": "该目录下每个子目录视为一个相册，名为 年.省.市 格式。"
+    "root": "albums",
+    "_note": "相对 album_dir（timeecho.env 的 ALBUM_DIR）；该目录下每个子目录视为一个相册，名为 年.省.市 格式。"
   },
 
-  "favorites_file": "05.photo/.albumdata/favorites.txt",
+  "favorites_file": ".albumdata/favorites.txt",
 
   "places": [],
 

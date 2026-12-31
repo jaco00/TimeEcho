@@ -12,6 +12,7 @@ serve.py — 静态相册 HTTP 服务
 """
 from __future__ import annotations
 
+import csv
 import io
 import os
 import re
@@ -42,8 +43,10 @@ from pathlib import Path
 
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 
+import path_config as pc
+
 # 管理端常量
-ADMIN_FILE = "admin.json"
+ADMIN_FILE = pc.ADMIN_FILE
 DELETE_FILE = "delete.json"
 COVER_FILE = "cover.json"
 FAVORITES_FILE = "favorites.txt"  # 位于 .albumdata，生成器据此写 layout.json 的 favorite
@@ -113,14 +116,16 @@ _TAGS_CACHE: dict = {"sig": None, "payload": None}
 _TAGS_LOCK = threading.Lock()
 _TAG_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
-# ---------- 相册导入工具（serve.py 启动独立 gen_album.py） ----------
+# ---------- 相册生成工具（serve.py 启动独立 gen_album.py） ----------
 # 只有 serve.py 监听 HTTP；生成器是独立进程，进度通过 .cache/tools/ 文件交接。
 _TOOLS_LOCK = threading.Lock()
+_BACKUP_MANAGERS: dict = {}
+_BACKUP_MANAGER_LOCK = threading.Lock()
 _TOOLS_JOB: dict = {
     "proc": None, "handler": None, "status_path": None, "events_path": None,
     "log_path": None, "source": None, "finalized": False,
 }
-# 批量压缩转码工具：独立作业槽（可与导入工具并存），进度由脚本自己写 JSON/JSONL。
+# 批量压缩转码工具：独立作业槽（可与生成工具并存），进度由脚本自己写 JSON/JSONL。
 _TRANS_JOB: dict = {
     "proc": None, "status_path": None, "events_path": None, "log_path": None,
     "source": None, "dst": None, "finalized": False, "cmd": None,
@@ -308,6 +313,120 @@ def _atomic_json(path: Path, obj) -> None:
     os.replace(tmp, path)
 
 
+def _remember_raw_source(source: Path) -> None:
+    """执行照片压缩或备份校验后，把所选 RAW 源目录写进 config.json 的 raw_source_dir。
+
+    配置最初为空，之后保持上一次操作的目录；与 timeecho.env 的 ALBUM_DIR（相册目录）分工持久化。
+    写配置失败不应影响正在启动的任务。
+    """
+    cfg_path = Path(__file__).resolve().parent / pc.CONFIG_FILE
+    try:
+        cfg = pc.load_config(cfg_path)
+        val = str(source)
+        if cfg.get("raw_source_dir") == val:
+            return
+        cfg["raw_source_dir"] = val
+        pc.write_config(cfg_path, cfg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _configured_raw_source() -> str:
+    """读取 config.json 中已记录的 RAW 源目录。"""
+    cfg_path = Path(__file__).resolve().parent / pc.CONFIG_FILE
+    return str(pc.load_config(cfg_path).get("raw_source_dir") or "").strip()
+
+
+_PHOTO_LIST_DATED_RE = re.compile(r"^photo_list_(\d{8})_(\d{6})\.json$")
+_PHOTO_LIST_CACHE: dict = {"key": None, "value": None}
+
+
+def _rel_base(rel: str) -> tuple[str, str]:
+    """取相对路径的目录与主体名（忽略扩展名与编码尾巴），用于判断目标路径是否不同。"""
+    s = str(rel or "").strip().replace("\\", "/").lstrip("/").casefold()
+    p = Path(s)
+    stem = p.stem
+    for tail in (".venc", ".h265", ".h264"):
+        if stem.endswith(tail):
+            stem = stem[:-len(tail)]
+            break
+    return (p.parent.as_posix(), stem)
+
+
+def _pick_photo_list(albumdata: Path, refresh: bool = False) -> dict | None:
+    """从 .albumdata 选备份的文件列表，供批量压缩按列表处理。
+
+    优先级：photo_list.json（无日期）最高；其余按文件名中的 YYYYMMDD_HHMMSS 取最新，
+    再以修改时间兜底。返回 None 表示没有可用列表（缺失/损坏/空列表会顺延下一个）。
+    用户手动放入/替换列表后可用 refresh=True 跳过缓存，立即读到最新内容。
+    """
+    if refresh:
+        _PHOTO_LIST_CACHE["key"] = None
+        _PHOTO_LIST_CACHE["value"] = None
+    if not albumdata.is_dir():
+        return None
+    candidates: list[tuple[int, float, float, Path]] = []
+    plain = albumdata / "photo_list.json"
+    if plain.is_file():
+        st = plain.stat()
+        candidates.append((2, st.st_mtime, st.st_mtime, plain))
+    for p in albumdata.glob("photo_list_*.json"):
+        st = p.stat()
+        m = _PHOTO_LIST_DATED_RE.match(p.name)
+        ts = 0.0
+        if m:
+            try:
+                ts = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").timestamp()
+            except ValueError:
+                ts = 0.0
+        candidates.append((1, ts, st.st_mtime, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    cache_key = [(p.name, mt, ts) for _, ts, mt, p in candidates]
+    if _PHOTO_LIST_CACHE["key"] == cache_key:
+        return _PHOTO_LIST_CACHE["value"]
+    for _, _, _, p in candidates:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            continue
+        pairs = []
+        for it in items:
+            if isinstance(it, dict):
+                sr = str(it.get("source_rel") or "").strip()
+                ar = str(it.get("album_rel") or "").strip()
+            elif isinstance(it, str):
+                sr, ar = it.strip(), ""
+            else:
+                continue
+            if sr:
+                pairs.append({
+                    "source_rel": sr.replace("\\", "/").lstrip("/"),
+                    "album_rel": ar.replace("\\", "/").lstrip("/"),
+                })
+        if pairs:
+            mapped = sum(1 for it in pairs
+                         if it["album_rel"] and _rel_base(it["album_rel"]) != _rel_base(it["source_rel"]))
+            val = {
+                "name": p.name,
+                "count": len(pairs),
+                "mapped": mapped,
+                "generatedAt": str(data.get("generated_at") or ""),
+                "srcRoot": str(data.get("src_root") or ""),
+                "items": pairs,
+            }
+            _PHOTO_LIST_CACHE["key"] = cache_key
+            _PHOTO_LIST_CACHE["value"] = val
+            return val
+    _PHOTO_LIST_CACHE["key"] = cache_key
+    _PHOTO_LIST_CACHE["value"] = None
+    return None
+
+
 def _tool_paths(source: Path) -> tuple[Path, Path, Path]:
     """导入任务的运行时状态放在所选相册目录的 .cache/tools/ 下。"""
     tools = source / ".cache" / "tools"
@@ -318,7 +437,7 @@ def _tool_paths(source: Path) -> tuple[Path, Path, Path]:
 
 
 def _transcode_paths(target: Path) -> tuple[Path, Path, Path]:
-    """转码记录放目标输出目录下的 .transcode-history/，与相册/导入工具解耦。
+    """转码记录放目标输出目录下的 .transcode-history/，与相册/生成工具解耦。
 
     目标目录由管理员在页面选，转码产物写哪里、记录就写哪里；每个目录只保留
     最后一次任务的记录（状态文件覆盖式、JSONL 每次清空），天然无需淘汰。
@@ -427,38 +546,26 @@ def _tail_events(path: Path | None, limit: int = 200, types: set[str] | None = N
     return out
 
 
-def _reload_album_paths(source: Path) -> None:
-    """生成完切换相册目录后，让运行中的服务热加载新路径，无需重启。"""
+def _reload_album_paths() -> None:
+    """生成完切换相册目录后，让运行中的服务按 timeecho.env 热加载新路径，无需重启。"""
     global _INFO_CACHE_PATH
     here = Path(__file__).resolve().parent
-    state: dict = {}
-    try:
-        state = json.loads((here / "serve_state.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        pass
-
-    def pick(key: str, fallback: Path) -> Path:
-        value = state.get(key)
-        return Path(value) if value else fallback
-
-    site = pick("site", here / "site")
-    data = pick("data", source / ".albumdata")
-    cache = pick("cache", source / ".cache")
-    thumb = pick("thumb", source / ".cache" / "thumbnail")
-    photos = pick("source", source)
+    paths = pc.AlbumPaths.from_config(here / pc.CONFIG_FILE)
 
     H = _TOOLS_JOB.get("handler")
     if H is not None:
-        H.site, H.data, H.cache, H.thumb, H.photos = site, data, cache, thumb, photos
-        H.admin_path = data / ADMIN_FILE
-        H.delete_path = data / DELETE_FILE
-        H.cover_path = data / COVER_FILE
-        H.favorites_path = data / FAVORITES_FILE
-        H.private_path = data / PRIVATE_FILE
-        H.moves_path = data / MOVES_FILE
-        H.created_path = data / ALBUM_CREATED_FILE
-        H.recycle_path = data / RECYCLE_DIR
-        H.info_cache_path = cache / "info_cache.json"
+        H.site, H.data, H.cache, H.thumb, H.photos = (
+            paths.site, paths.data, paths.cache, paths.thumb, paths.album_dir)
+        H.admin_path = paths.data_file(ADMIN_FILE)
+        H.delete_path = paths.data_file(DELETE_FILE)
+        H.cover_path = paths.data_file(COVER_FILE)
+        H.favorites_path = paths.data_file(FAVORITES_FILE)
+        H.private_path = paths.data_file(PRIVATE_FILE)
+        H.moves_path = paths.data_file(MOVES_FILE)
+        H.created_path = paths.data_file(ALBUM_CREATED_FILE)
+        H.recycle_path = paths.recycle
+        H.backup_dir = paths.backup_dir
+        H.info_cache_path = paths.cache_file("info_cache.json")
     with _STORAGE_LOCK:
         _STORAGE_CACHE.clear()
     with _INFO_CACHE_LOCK:
@@ -2654,6 +2761,10 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             "/api/tools/cancel": self.api_tools_cancel,
             "/api/tools/transcode-start": self.api_transcode_start,
             "/api/tools/transcode-cancel": self.api_transcode_cancel,
+            "/api/tools/backup-scan": self.api_backup_scan,
+            "/api/tools/backup-cancel": self.api_backup_cancel,
+            "/api/tools/backup-move": self.api_backup_move,
+            "/api/tools/backup-export": self.api_backup_export,
             "/api/tools/classify-start": self.api_classify_start,
             "/api/tools/classify-cancel": self.api_classify_cancel,
             "/api/tools/install-deps-start": self.api_install_deps_start,
@@ -2672,7 +2783,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         except IndexLockBusy:
             self._json_no_store({
                 "ok": False,
-                "error": "相册导入或其他管理操作进行中，请稍后重试",
+                "error": "相册生成或其他管理操作进行中，请稍后重试",
             }, 409)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -2867,7 +2978,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         ])
 
 
-    # ---------- 相册导入工具 ----------
+    # ---------- 相册生成工具 ----------
     def _tools_authorized(self) -> bool:
         # 没有设置管理密码时工具页开放（否则会死锁：没密码进不了页面设密码）。
         # 已设置密码后，所有工具接口都需要管理模式 Cookie。
@@ -2897,6 +3008,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             "generator": str(generator),
             "passwordScript": str(password_script),
             "source": str(self.photos),
+            "rawSource": _configured_raw_source(),
             "workers": workers,
             "cpuCores": os.cpu_count() or 1,
             "adminEnabled": self._admin_enabled(),
@@ -2974,6 +3086,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 "speedDefault": speed_default(mode, sp) if sp else "",
                 "speedMap": mode.get("speed_map") or {},
             })
+        plist = _pick_photo_list(self.data)
         obj = {
             "ok": True,
             "imageExt": cfg.get("ImageOutputExt") or ".avif",
@@ -2982,6 +3095,8 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             "imageTools": image_tools,
             "videoModes": video_modes,
             "detectedEncoder": _video_encoder_detected(),
+            "photoList": ({k: plist[k] for k in ("name", "count", "mapped", "generatedAt", "srcRoot")}
+                          if plist else None),
         }
         return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
@@ -3042,7 +3157,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             self._json_no_store({"ok": False, "error": "当前服务端不具备转码环境（需 Windows + 脚本 + bin）"}, code=403)
             return
         body = self._body_json()
-        raw_src = str(body.get("source") or "").strip()
+        raw_src = str(body.get("source") or "").strip() or _configured_raw_source()
         if not raw_src:
             self._json_no_store({"ok": False, "error": "请先选择 RAW 源目录"}, code=400)
             return
@@ -3116,6 +3231,8 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                     return
                 image_qualities[name.strip()] = q
         show_details = bool(body.get("showDetails"))
+        # 默认勾选「跳过已存在的产物」：只有用户显式取消勾选才传 --overwrite。
+        skip_existing = True if body.get("skipExisting") is None else bool(body.get("skipExisting"))
         try:
             workers = int(body.get("workers") or 0)
         except Exception:  # noqa: BLE001
@@ -3123,6 +3240,19 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         if workers < 1:
             workers = _cpu_half_workers()
         workers = max(1, min(os.cpu_count() or 1, workers))
+
+        # .albumdata 里有用户主动放入的文件列表时，每次启动都重新读取最新列表，
+        # 只压缩列表里的源文件；是否覆盖已有产物由页面「跳过已存在的产物」决定。
+        photo_list = _pick_photo_list(self.data, refresh=True)
+        list_file = None
+        if photo_list:
+            tools_dir = self.cache / "tools"
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            list_file = tools_dir / "compress_selected_list.txt"
+            with list_file.open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                for it in photo_list["items"]:
+                    w.writerow([it["source_rel"], it.get("album_rel") or ""])
 
         with _TOOLS_LOCK:
             proc = _TRANS_JOB.get("proc")
@@ -3133,10 +3263,15 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             status_path, events_path, log_path = _transcode_paths(dst)
             cmd = [sys.executable, str(script), command, str(source), str(dst),
                    "--yes", "--no-pause", "--quiet",
-                   "--mode", "all", "--workers", str(workers),
+                   "--mode", "list" if list_file else "all",
+                   "--workers", str(workers),
                    "--encoder", encoder,
                    "--progress-jsonl", str(events_path),
                    "--progress-status", str(status_path)]
+            if list_file:
+                cmd += ["--list-file", str(list_file)]
+            if not skip_existing:
+                cmd += ["--overwrite"]
             if image_qualities:
                 for name, q in image_qualities.items():
                     cmd += ["--image-quality-tool", f"{name}={q}"]
@@ -3173,6 +3308,8 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 return
             finally:
                 log.close()
+            # 用户已执行一次照片压缩：把这次的 RAW 源目录记进配置，供备份校验/修复复用
+            _remember_raw_source(source)
             _TRANS_JOB.update(proc=proc, status_path=status_path,
                               events_path=events_path, log_path=log_path,
                               source=str(source), dst=str(dst),
@@ -3181,7 +3318,9 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                              "source": str(source), "dst": str(dst),
                              "started": job_started,
                              "imageQualities": image_qualities,
-                             "showDetails": show_details})
+                             "showDetails": show_details,
+                             "photoList": ({k: photo_list[k] for k in ("name", "count")}
+                                           if photo_list else None)})
 
     def api_transcode_cancel(self) -> None:
         if not self._tools_authorized():
@@ -3823,16 +3962,135 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         })
         return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
+    # ---------- 备份校验 / 源文件同步移动 / 文本备份包 ----------
+
+    def _backup_manager(self):
+        key = str(self.data.resolve())
+        with _BACKUP_MANAGER_LOCK:
+            mgr = _BACKUP_MANAGERS.get(key)
+            if mgr is None:
+                import backup_sync
+                mgr = backup_sync.BackupManager(self.photos, self.data, self.cache,
+                                                getattr(self, "backup_dir", None))
+                _BACKUP_MANAGERS[key] = mgr
+            return mgr
+
+    def backup_status_payload(self) -> bytes:
+        st = self._backup_manager().status_payload()
+        return json.dumps({"ok": True, "status": st}, ensure_ascii=False).encode("utf-8")
+
+    def backup_result_payload(self) -> bytes:
+        res = self._backup_manager().result_payload()
+        res["ok"] = True
+        return json.dumps(res, ensure_ascii=False).encode("utf-8")
+
+    def api_backup_scan(self) -> None:
+        if not self._tools_authorized():
+            self._tools_denied()
+            return
+        import backup_sync
+        mgr = self._backup_manager()
+        with mgr.lock:
+            if mgr.running():
+                self._json_no_store({"ok": False, "error": "已有备份校验任务在运行"}, code=409)
+                return
+        body = self._body_json()
+        raw_src = str(body.get("source") or "").strip() or _configured_raw_source()
+        if not raw_src:
+            self._json_no_store({"ok": False, "error": "请先选择 RAW 源目录"}, code=400)
+            return
+        try:
+            src_root = Path(raw_src).expanduser().resolve()
+        except OSError:
+            self._json_no_store({"ok": False, "error": "源目录路径无效"}, code=400)
+            return
+        if not src_root.is_dir():
+            self._json_no_store({"ok": False, "error": f"源目录不存在：{src_root}"}, code=400)
+            return
+        if src_root == self.photos.resolve():
+            self._json_no_store({"ok": False, "error": "源目录与相册目录相同，无法校验"}, code=400)
+            return
+        ffprobe = str(Path(__file__).resolve().parent / "bin" / "ffprobe.exe")
+        quick = bool(body.get("quick"))
+        _remember_raw_source(src_root)
+
+        def _run():
+            try:
+                mgr.scan(src_root, ffprobe, quick=quick)
+            except Exception as exc:  # noqa: BLE001
+                mgr._set_status(state="error", stoppable=False, finished=time.time(),
+                                message="校验失败", error=str(exc))
+
+        started = time.time()
+        mgr.thread = threading.Thread(target=_run, name="timeecho-backup-scan", daemon=True)
+        mgr.thread.start()
+        self._json_no_store({"ok": True, "started": started,
+                             "source": str(src_root), "quick": quick})
+
+    def api_backup_cancel(self) -> None:
+        if not self._tools_authorized():
+            self._tools_denied()
+            return
+        ok = self._backup_manager().cancel()
+        self._json_no_store({"ok": ok})
+
+    def api_backup_move(self) -> None:
+        if not self._tools_authorized():
+            self._tools_denied()
+            return
+        mgr = self._backup_manager()
+        body = self._body_json()
+        selected = body.get("moves")
+        if selected is not None and not isinstance(selected, list):
+            self._json_no_store({"ok": False, "error": "移动列表格式无效"}, code=400)
+            return
+        out = mgr.execute_moves(selected)
+        self._json_no_store(out, code=200 if out.get("ok") else 400)
+
+    def api_backup_export(self) -> None:
+        if not self._tools_authorized():
+            self._tools_denied()
+            return
+        out = self._backup_manager().export_backup()
+        self._json_no_store(out, code=200 if out.get("ok") else 400)
+
+    def api_backup_download(self) -> None:
+        if not self._tools_authorized():
+            self._tools_denied()
+            return
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        name = str((qs.get("name") or [""])[0])
+        if not name or "/" in name or "\\" in name or not name.endswith(".zip"):
+            self.send_error(400)
+            return
+        mgr = self._backup_manager()
+        p = mgr.backup_dir / name
+        if not p.is_file():
+            p = self.data / name  # 兼容旧版放在 .albumdata 的备份包
+        if not p.is_file() or p.parent.resolve() not in (mgr.backup_dir.resolve(), self.data.resolve()):
+            self.send_error(404)
+            return
+        data = p.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{urllib.parse.quote(name)}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
     def api_tools_start(self) -> None:
         if not self._tools_authorized():
             self._tools_denied()
             return
         here = Path(__file__).resolve().parent
         if not (os.name == "nt" and (here / "gen_album.py").is_file()):
-            self._json_no_store({"ok": False, "error": "当前服务端不是 Windows，导入工具不可用"}, code=403)
+            self._json_no_store({"ok": False, "error": "当前服务端不是 Windows，相册生成工具不可用"}, code=403)
             return
         body = self._body_json()
-        # 相册目录只能来自服务端配置（serve_state.json → self.photos），
+        # 相册目录只能来自服务端配置（timeecho.env 的 ALBUM_DIR → self.photos），
         # 绝不读客户端 source：否则伪造 POST 可换目录，绕过 admin.json 鉴权。
         source = self.photos
         if not source.is_dir():
@@ -3894,17 +4152,20 @@ class AlbumHandler(SimpleHTTPRequestHandler):
                 log.close()
             # 子进程已启动，锁由它自己接力持有（启动阶段有 10s 宽限重试）
             probe_lock.release()
+            started_ts = time.time()
             _atomic_json(status_path, {
-                "version": 1, "state": "starting", "stage": "启动",
-                "pid": proc.pid, "started": time.time(), "finished": None,
-                "source": str(source), "mode": mode, "workers": workers,
+                "version": 1, "state": "starting", "phase": "start", "stage": "启动",
+                "pid": proc.pid, "started": started_ts, "finished": None,
+                "ts": started_ts, "source": str(source), "mode": mode, "workers": workers,
                 "done": 0, "cached": 0, "failed": 0, "total": 0,
                 "reused": 0, "progress": 0, "process_started": None,
+                "pre_done": 0, "pre_total": 0, "scan_done": 0, "slow": None,
                 "message": "正在启动生成器…",
             })
             _TOOLS_JOB.update(proc=proc, status_path=status_path, events_path=events_path,
                               log_path=log_path, source=str(source), finalized=False, cmd=cmd)
-        self._json_no_store({"ok": True, "pid": proc.pid, "source": str(source)})
+        self._json_no_store({"ok": True, "pid": proc.pid,
+                             "source": str(source), "started": started_ts})
 
     def api_tools_cancel(self) -> None:
         if not self._tools_authorized():
@@ -3940,11 +4201,22 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             running = proc is not None and proc.poll() is None
             finalized = _TOOLS_JOB.get("finalized")
         status = _read_json(status_path, {
-            "version": 1, "state": "idle", "stage": "", "message": "",
+            "version": 1, "state": "idle", "phase": "", "stage": "", "message": "",
             "done": 0, "cached": 0, "failed": 0, "total": 0,
             "reused": 0, "progress": 0, "process_started": None,
-            "started": None, "finished": None, "source": "",
+            "pre_done": 0, "pre_total": 0, "scan_done": 0, "slow": None,
+            "started": None, "finished": None, "source": "", "ts": None,
         })
+        now = time.time()
+        ts = float(status.get("ts") or 0)
+        if not ts and status_path:
+            try:
+                ts = status_path.stat().st_mtime
+            except OSError:
+                ts = 0.0
+        # 服务重启后内存作业槽为空，但生成器进程可能仍在跑：用状态快照新鲜度识别。
+        if proc is None and status.get("state") in ("starting", "running") and (now - ts) < 15:
+            running = True
         if proc is not None and not running and not finalized:
             rc = proc.returncode
             if rc == 0:
@@ -3962,7 +4234,7 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             with _TOOLS_LOCK:
                 _TOOLS_JOB["finalized"] = True
             if source and rc == 0:
-                _reload_album_paths(Path(source))
+                _reload_album_paths()
         now = time.time()
         start = status.get("started") or now
         end = status.get("finished") or now
@@ -3984,9 +4256,27 @@ class AlbumHandler(SimpleHTTPRequestHandler):
         work_sec = max(0.001, (status.get("finished") or now) - pstart) if pstart else 0
         speed = done / work_sec if work_sec and done else 0.0
         eta = ((total - progress) / speed) if (speed and running and total > progress) else 0.0
+        # 预处理/扫描阶段还没有进入逐文件处理，用已核对文件数估算速度与剩余时间。
+        # 注意 pre_done=0 是合法值，不能用 `or scan_done` 回退：扫描数等于总数，
+        # 会把「刚开始预处理」误算成几千万张/秒的假速度。
+        if status.get("phase") == "scan":
+            pre_total = max(0, int(status.get("pre_total") or 0))
+            pre_done = max(0, int(status.get("scan_done") or 0))
+            pre_sec = max(0.001, now - float(status.get("started") or now))
+            if pre_done:
+                speed = pre_done / pre_sec
+                eta = ((pre_total - pre_done) / speed) if (running and pre_total > pre_done) else 0.0
+        elif status.get("phase") == "preprocess":
+            pre_total = max(0, int(status.get("pre_total") or 0))
+            pre_done = max(0, int(status.get("pre_done") or 0))
+            pre_sec = max(0.001, now - float(status.get("started") or now))
+            if pre_done:
+                speed = pre_done / pre_sec
+                eta = ((pre_total - pre_done) / speed) if (running and pre_total > pre_done) else 0.0
         status.update(total=total, reused=reused, progress=progress,
                       speed=round(speed, 2), eta=round(eta, 1))
         status["running"] = running
+        status["ts"] = ts
         obj = {"ok": True, "status": status, "events": _tail_lines(events_path),
                "cmd": _TOOLS_JOB.get("cmd"), "log": str(_TOOLS_JOB.get("log_path") or "")}
         return json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -4053,6 +4343,31 @@ class AlbumHandler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return io.BytesIO(payload)
+        if parsed.path == "/api/tools/backup-status":
+            if not self._tools_authorized():
+                self._json_no_store({"ok": False, "error": "需要管理模式密码"}, code=401)
+                return None
+            payload = self.backup_status_payload()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return io.BytesIO(payload)
+        if parsed.path == "/api/tools/backup-result":
+            if not self._tools_authorized():
+                self._json_no_store({"ok": False, "error": "需要管理模式密码"}, code=401)
+                return None
+            payload = self.backup_result_payload()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return io.BytesIO(payload)
+        if parsed.path == "/api/tools/backup-download":
+            self.api_backup_download()
+            return None
         if parsed.path == "/api/tools/transcode-history":
             if not self._tools_authorized():
                 self._json_no_store({"ok": False, "error": "需要管理模式密码"}, code=401)
@@ -4325,106 +4640,71 @@ class AlbumHandler(SimpleHTTPRequestHandler):
 
 
 def build_handler(site, data, cache, thumb, photos, prefix, cfg_path):
+    """统一由 AlbumPaths 组合 handler 所需目录。"""
     class H(AlbumHandler):
         pass
-    H.site = site
-    H.data = data
-    H.cache = cache
-    H.thumb = thumb
-    H.photos = photos
+    paths = pc.AlbumPaths.compose(
+        Path(cfg_path).parent, photos,
+        cfg=pc.load_config(Path(cfg_path)))
+    H.site, H.data, H.cache, H.thumb, H.photos = (
+        paths.site, paths.data, paths.cache, paths.thumb, paths.album_dir)
     H.photos_prefix = prefix
     H.config_path = cfg_path
-    H.admin_path = data / ADMIN_FILE
-    H.delete_path = data / DELETE_FILE
-    H.cover_path = data / COVER_FILE
-    H.favorites_path = data / FAVORITES_FILE
-    H.private_path = data / PRIVATE_FILE
-    H.moves_path = data / MOVES_FILE
-    H.created_path = data / ALBUM_CREATED_FILE
-    H.recycle_path = data / RECYCLE_DIR
+    H.admin_path = paths.data_file(ADMIN_FILE)
+    H.delete_path = paths.data_file(DELETE_FILE)
+    H.cover_path = paths.data_file(COVER_FILE)
+    H.favorites_path = paths.data_file(FAVORITES_FILE)
+    H.private_path = paths.data_file(PRIVATE_FILE)
+    H.moves_path = paths.data_file(MOVES_FILE)
+    H.created_path = paths.data_file(ALBUM_CREATED_FILE)
+    H.recycle_path = paths.recycle
+    H.backup_dir = paths.backup_dir
     return H
-
-
-def _write_state(path: Path, state: dict) -> None:
-    """原子写 serve_state.json，避免写到一半被守护进程重启读坏。"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def main():
     here = Path(__file__).resolve().parent
-    cfg_path = here / "config.json"
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-
-    def resolve(value, default):
-        p = Path(value if value else default)
-        return p if p.is_absolute() else (here / p)
-
-    out = cfg.get("output", {})
+    cfg_path = here / pc.CONFIG_FILE
+    cfg = pc.load_config(cfg_path)
     srv = cfg.get("server", {})
-    state_path = here / "serve_state.json"
+    env = pc.read_runtime_env(here)
 
     parser = argparse.ArgumentParser(description="静态相册 HTTP 服务")
     parser.add_argument("--port", type=int, default=int(srv.get("port", 50001)))
     parser.add_argument("--host", default=srv.get("host", "0.0.0.0"))
     parser.add_argument("--source", metavar="DIR",
-                        help="相册数据根目录（含原图以及 .thumb / .albumdata 子目录）。"
-                             "首次在路由器上部署时传一次，路径会写入 serve_state.json，之后无需再传。")
-    parser.add_argument("--write-state", action="store_true",
-                        help="只把 --source 解析出的路径写入 serve_state.json 后退出，不启动服务。")
+                        help="相册数据根目录（含原图以及 .cache/thumbnail、.albumdata 子目录）。"
+                             "传入时会同步 timeecho.env 的 ALBUM_DIR，之后直接启动无需再传。")
+    parser.add_argument("--write-env", "--write-config", dest="write_env", action="store_true",
+                        help="只把 --source 写入 timeecho.env 的 ALBUM_DIR 后退出，不启动服务。")
     args = parser.parse_args()
 
-    # --source：把相册根目录及其派生路径落到状态文件，实现"输入一次就记住"。
-    # site（前端静态文件）始终用程序目录下的 site/，与相册数据目录无关。
+    # --source：同步 timeecho.env 的 ALBUM_DIR（相册目录的唯一真相）。
+    # 其余派生路径由 AlbumPaths 按 config.json 组合，site 始终用程序目录下的 site/。
     if args.source:
         src = Path(args.source).expanduser()
         if not src.is_absolute():
             src = (Path.cwd() / src).resolve()
-        site = here / "site"
-        state = {
-            "source": str(src),
-            "thumb": str(src / ".cache" / "thumbnail"),
-            "data": str(src / ".albumdata"),
-            "cache": str(src / ".cache"),
-            "site": str(site),
-        }
-        _write_state(state_path, state)
-        print(f"\n  已写入 {state_path}")
-        for key in ("source", "thumb", "data", "cache", "site"):
-            print(f"    {key:<7} {state[key]}")
-        # 顺手提示每一项是否存在，部署时少走弯路
-        for key in ("source", "thumb", "data", "cache", "site"):
-            if not Path(state[key]).exists():
-                print(f"    [警告] {key} 路径不存在：{state[key]}")
-        if args.write_state:
-            print("\n  仅写入配置，服务未启动。\n")
+        env_file = pc.write_runtime_env(here, {pc.ENV_ALBUM_KEY: str(src)})
+        env = pc.read_runtime_env(here)
+        new_paths = pc.AlbumPaths.from_config(cfg_path, cfg=cfg, env=env)
+        print(f"\n  已写入 {env_file}  {pc.ENV_ALBUM_KEY}={src}")
+        for key, val in (("source", new_paths.album_dir), ("thumb", new_paths.thumb),
+                         ("data", new_paths.data), ("cache", new_paths.cache),
+                         ("site", new_paths.site)):
+            print(f"    {key:<7} {val}")
+            if not val.exists():
+                print(f"    [警告] {key} 路径不存在：{val}")
+        if args.write_env:
+            print("\n  仅写入运行配置，服务未启动。\n")
             return
         print()
-    elif args.write_state:
-        parser.error("--write-state 需要同时指定 --source")
+    elif args.write_env:
+        parser.error("--write-env 需要同时指定 --source")
 
-    # 读取状态文件（由 gen_album.py 或上面的 --source 写入），退回 config 默认值。
-    state: dict = {}
-    if state_path.exists():
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            state = {}
-
-    def state_path_or(key: str, fallback: Path) -> Path:
-        value = state.get(key)
-        return Path(value) if value else fallback
-
-    site = state_path_or("site", resolve(out.get("site_dir"), "site"))
-    photos = state_path_or("source", Path(cfg.get("source_dir", "05.photo")))
-    if not photos.is_absolute():
-        photos = here / photos
-    # data/cache/thumb 都在源目录内部，fallback 直接基于 photos 构造，
-    # 与 gen_album.resolve_paths 的"去首段源目录名"规则保持一致。
-    data = state_path_or("data", photos / ".albumdata")
-    cache = state_path_or("cache", photos / ".cache")
-    thumb = state_path_or("thumb", photos / ".cache" / "thumbnail")
+    # 统一由 AlbumPaths 按 timeecho.env + config.json 组合派生目录。
+    paths = pc.AlbumPaths.from_config(cfg_path, cfg=cfg, env=env)
+    site, photos, data, cache, thumb = paths.site, paths.album_dir, paths.data, paths.cache, paths.thumb
     prefix = srv.get("photos_url_prefix", "/photos")
 
     # 状态文件里若还是电脑上的 Windows 路径，在 Linux 上会拼出奇怪的相对路径，直接给出明确提示。
@@ -4438,7 +4718,7 @@ def main():
 
     # 前端启动时会读 /data/delete.json；老数据没有这个文件就补一个空的。
     try:
-        delete_file = data / DELETE_FILE
+        delete_file = paths.data_file(DELETE_FILE)
         if not delete_file.exists():
             delete_file.write_text(json.dumps({"version": 1, "items": [], "purged": []},
                                               ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4446,7 +4726,7 @@ def main():
         pass
 
     handler = build_handler(site, data, cache, thumb, photos, prefix, cfg_path)
-    handler.info_cache_path = cache / "info_cache.json"
+    handler.info_cache_path = paths.cache_file("info_cache.json")
     _TOOLS_JOB["handler"] = handler
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
     print(f"\n  TimeEcho 服务已启动")

@@ -44,8 +44,10 @@ import zlib
 import warnings
 import traceback
 from datetime import datetime
+import datetime as _dt
 from pathlib import Path
 
+import path_config as pc
 import index_store as ix
 from index_lock import IndexLock
 
@@ -496,6 +498,161 @@ def exif_pick_datetime(exif) -> str | None:
     return None
 
 
+# ------------------------------------------------------- 拍摄时间（可信度分层）
+# 照片 EXIF 与视频容器时间统一做合理性过滤 + 年份锚点 + 同目录 EXIF 交叉校验。
+# QuickTime/MP4 的 mvhd/mdhd creation_time 以 1904-01-01 为纪元；
+# 老设备/相机没电或人工按目录年份补写的占位值常表现为 1 月 1 日整点
+# （如 2011-01-01T04:00:00Z = 本地 12:00、2022:01:01 12:00:00、2000:01:01）。
+# 占位值只提供「年份锚点」（2000 以前直接判无效），绝不参与「最早精确时间」竞争。
+QT_EPOCH_OFFSET = 2082844800
+MIN_PLAUSIBLE_TS = int(_dt.datetime(2001, 1, 1).timestamp())
+CONTAINER_DATE_RE = re.compile(
+    r"(\d{4})[-:./](\d{2})[-:./](\d{2})[T _\-](\d{2})[:-]?(\d{2})[:-]?(\d{2})"
+    r"(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?",
+    re.IGNORECASE,
+)
+MMEXPORT_RE = re.compile(r"mmexport(1[3-9]\d{11})")
+DIR_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
+
+
+def plausible_video_ts(ts: int | None) -> bool:
+    """合理性过滤：排除 1900/1904/1970/2000 默认日期、未来时间。"""
+    if ts is None:
+        return False
+    return MIN_PLAUSIBLE_TS <= ts <= time.time() + 86400
+
+
+def parse_container_datetime(value: str) -> tuple[int, bool] | None:
+    """解析 ffprobe creation_time（支持 Z / ±HH:MM 与 ';' 双值）。返回 (unix秒, 是否带时区)。"""
+    if not value:
+        return None
+    s = str(value).split(";")[0].strip()
+    m = CONTAINER_DATE_RE.search(s)
+    if not m:
+        return None
+    y, mo, d, h, mi, sec = (int(x) for x in m.groups()[:6])
+    tz = m.group(7)
+    try:
+        dt = _dt.datetime(y, mo, d, h, mi, sec)
+        if tz:
+            if tz.upper() == "Z":
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            else:
+                sign = 1 if tz[0] == "+" else -1
+                off = tz[1:].replace(":", "")
+                dt = dt.replace(tzinfo=_dt.timezone(
+                    sign * _dt.timedelta(hours=int(off[:2]), minutes=int(off[2:4]))
+                ))
+        return int(dt.timestamp()), bool(tz)
+    except (ValueError, OverflowError):
+        return None
+
+
+def placeholder_anchor(ts: int, tz_aware: bool = False) -> tuple[int, int] | None:
+    """每月 1 日整点视为「只知年/月」的占位值（老设备默认或人工按目录补写）。
+
+    如 2011-01-01T04:00:00Z（本地 12:00）、2022:01:01 12:00:00、2023-07-01 12:00:00。
+    只提供 (年, 月) 锚点，不参与「最早精确时刻」竞争。
+    """
+    if not plausible_video_ts(ts):
+        return None
+    dt = _dt.datetime.fromtimestamp(
+        ts, _dt.timezone.utc if tz_aware else None)
+    if dt.day == 1 and dt.minute == 0 and dt.second == 0:
+        return dt.year, dt.month
+    return None
+
+
+def anchor_to_ts(anchor) -> int:
+    """没有更精确信息时，用 (年, 月) 锚点定位到该月 1 日 12:00（本地）。"""
+    year, month = anchor if isinstance(anchor, (tuple, list)) else (anchor, 1)
+    return int(_dt.datetime(int(year), int(month), 1, 12, 0, 0).timestamp())
+
+
+def exif_datetime_candidates(exif) -> list[str]:
+    """DateTimeOriginal / DateTimeDigitized / DateTime 全部候选，便于交叉校验。"""
+    try:
+        eifd = exif.get_ifd(34665)
+    except Exception:
+        eifd = {}
+    out: list[str] = []
+    for source in (eifd, exif):
+        for tag in (36867, 36868, 306):
+            value = source.get(tag)
+            if value and str(value) not in out:
+                out.append(str(value))
+    return out
+
+
+PHONE_TOKENS = (
+    "iphone", "ipad", "huawei", "meitu", "samsung sm-", "samsung galaxy",
+    "xiaomi", "redmi", "oppo", "vivo", "oneplus", "pixel", "honor",
+    "meizu", "realme", "motorola", "nokia", "sony xperia", "lg-",
+)
+
+
+def is_phone_exif(camera: str) -> bool:
+    """手机（iPhone/华为/三星/小米/OPPO/vivo/美图…）EXIF 时间最可信，第一优先。"""
+    c = (camera or "").lower().strip()
+    return bool(c) and any(tok in c for tok in PHONE_TOKENS)
+
+
+def is_camera_exif(camera: str) -> bool:
+    """区分相机（Nikon/Canon/Kodak/Sony DSC/Olympus/Casio/Panasonic…）与手机。"""
+    c = (camera or "").lower().strip()
+    return bool(c) and not any(tok in c for tok in PHONE_TOKENS)
+
+
+def camera_jan1_default(camera: str, ts: int) -> bool:
+    """相机没电/换电池后日期常重置成 1 月 1 日（年份也可能是默认年），
+    时分秒却照常写入，不能当成精确拍摄时间，也不能当年份锚点。"""
+    if not is_camera_exif(camera):
+        return False
+    dt = _dt.datetime.fromtimestamp(ts)
+    return dt.month == 1 and dt.day == 1
+
+
+def classify_local_dates(values: list, camera: str = ""
+                         ) -> tuple[list[int], tuple[int, int] | None]:
+    """把本地时间串/时间戳分成 (精确候选, 占位年月锚点)；相机 1 月 1 日直接判无效。"""
+    precise: list[int] = []
+    anchor: tuple[int, int] | None = None
+    for v in values:
+        ts = v if isinstance(v, (int, float)) else parse_datetime(v)
+        ts = int(ts) if ts is not None else None
+        if not plausible_video_ts(ts):
+            continue
+        if camera_jan1_default(camera, ts):
+            continue
+        pa = placeholder_anchor(ts, False)
+        if pa:
+            anchor = pa if anchor is None else min(anchor, pa)
+        else:
+            precise.append(int(ts))
+    return precise, anchor
+
+
+def mmexport_ts(name: str) -> int | None:
+    """微信 mmexport<13位毫秒>：相机 EXIF 无效时优先采用（导出时间近似拍摄时间）。"""
+    m = MMEXPORT_RE.search(name or "")
+    if not m:
+        return None
+    ts = int(int(m.group(1)) / 1000)
+    return ts if plausible_video_ts(ts) else None
+
+
+def dir_year_anchor(rel: str) -> int | None:
+    """从目录名取年份约束（优先顶层 20\\d{2}，如 2022/WeiXin -> 2022）。"""
+    parts = rel.replace("\\", "/").split("/")[:-1]
+    for part in parts:
+        m = DIR_YEAR_RE.search(part)
+        if m:
+            y = int(m.group(1))
+            if 2001 <= y <= _dt.datetime.now().year + 1:
+                return y
+    return None
+
+
 def dms_to_float(dms, ref: str) -> float:
     try:
         d, m, s = float(dms[0]), float(dms[1]), float(dms[2])
@@ -639,38 +796,101 @@ def resolve_bin_tool(cfg: dict, key: str, name: str, root: Path) -> str | None:
     return found
 
 
-def probe_duration(abs_path: str, ffprobe: str | None, ffmpeg: str | None) -> float:
-    """读取视频时长（秒）：ffprobe（最准）> mvhd 解析 > ffmpeg -i stderr。"""
+def probe_video(abs_path: str, ffprobe: str | None, ffmpeg: str | None
+                ) -> tuple[float, list[int], int | None]:
+    """一次 ffprobe 同时取时长与 creation_time；再补充 mvhd/mdhd 的 QuickTime 创建时间。
+
+    返回 (duration秒, 精确候选ts列表, 占位年份锚点)。不修改源文件。
+    """
+    precise: list[int] = []
+    anchor: tuple[int, int] | None = None
+
+    def add_candidate(ts: int | None, tz_aware: bool = False) -> None:
+        nonlocal anchor
+        if not plausible_video_ts(ts):
+            return
+        pa = placeholder_anchor(ts, tz_aware)
+        if pa:
+            anchor = pa if anchor is None else min(anchor, pa)
+        elif ts not in precise:
+            precise.append(int(ts))
+
+    duration = 0.0
     if ffprobe:
         try:
             r = subprocess.run(
-                [ffprobe, "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", abs_path],
+                [ffprobe, "-v", "error",
+                 "-show_entries", "format=duration:format_tags=creation_time:stream_tags=creation_time",
+                 "-of", "json", abs_path],
                 capture_output=True, text=True, errors="replace", timeout=20,
             )
             if r.returncode == 0 and r.stdout.strip():
-                return round(float(r.stdout.strip().splitlines()[0]), 2)
+                data = json.loads(r.stdout)
+                fmt = data.get("format", {}) or {}
+                dur = fmt.get("duration")
+                if dur not in (None, "N/A"):
+                    try:
+                        duration = round(float(dur), 2)
+                    except (TypeError, ValueError):
+                        pass
+                raws = [(fmt.get("tags") or {}).get("creation_time")]
+                for st in data.get("streams", []) or []:
+                    raws.append((st.get("tags") or {}).get("creation_time"))
+                for raw in raws:
+                    if not raw:
+                        continue
+                    parsed = parse_container_datetime(raw)
+                    if parsed:
+                        add_candidate(parsed[0], parsed[1])
         except Exception:  # noqa: BLE001
             pass
+
     ext = os.path.splitext(abs_path)[1].lower()
     if ext in (".mp4", ".m4v", ".mov"):
         try:
+            size = os.path.getsize(abs_path)
             with open(abs_path, "rb") as fh:
-                head = fh.read(min(os.path.getsize(abs_path), 2 * 1024 * 1024))
+                head = fh.read(min(size, 2 * 1024 * 1024))
+                # faststart 之外的 moov 常在文件尾部，补读尾段（不解码媒体数据）
+                tail = b""
+                if size > 2 * 1024 * 1024:
+                    fh.seek(max(0, size - 512 * 1024))
+                    tail = fh.read()
+            blob = head + tail
             idx = head.find(b"mvhd")
             if idx >= 0:
                 ver = head[idx + 4]
                 if ver == 0:
-                    ts = int.from_bytes(head[idx + 16:idx + 20], "big")
+                    timescale = int.from_bytes(head[idx + 16:idx + 20], "big")
                     du = int.from_bytes(head[idx + 20:idx + 24], "big")
                 else:
-                    ts = int.from_bytes(head[idx + 24:idx + 28], "big")
+                    timescale = int.from_bytes(head[idx + 24:idx + 28], "big")
                     du = int.from_bytes(head[idx + 28:idx + 36], "big")
-                if ts:
-                    return round(du / ts, 2)
+                if timescale and not duration:
+                    duration = round(du / timescale, 2)
+            # mvhd / mdhd 的 creation_time 均为 1904 纪元秒数
+            for box in (b"mvhd", b"mdhd"):
+                start = 0
+                while True:
+                    idx = blob.find(box, start)
+                    if idx < 0:
+                        break
+                    start = idx + 4
+                    ver = blob[idx + 4] if idx + 4 < len(blob) else None
+                    try:
+                        if ver == 0:
+                            qt = int.from_bytes(blob[idx + 8:idx + 12], "big")
+                        elif ver == 1:
+                            qt = int.from_bytes(blob[idx + 8:idx + 16], "big")
+                        else:
+                            continue
+                        if qt:
+                            add_candidate(qt - QT_EPOCH_OFFSET, True)
+                    except Exception:
+                        pass
         except Exception:  # noqa: BLE001
             pass
-    if ffmpeg:
+    if not duration and ffmpeg:
         try:
             r = subprocess.run(
                 [ffmpeg, "-hide_banner", "-i", abs_path],
@@ -678,10 +898,10 @@ def probe_duration(abs_path: str, ffprobe: str | None, ffmpeg: str | None) -> fl
             )
             m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", r.stderr)
             if m:
-                return round(int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]), 2)
+                duration = round(int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]), 2)
         except Exception:  # noqa: BLE001
             pass
-    return 0.0
+    return duration, precise, anchor
 
 
 def extract_video_cover(abs_path: str, thumb_abs: str, params: dict) -> tuple[int, int] | None:
@@ -790,11 +1010,14 @@ def process_file(task: tuple) -> dict:
             warnings.simplefilter("always")
 
             if is_video:
-                # 视频：用文件名解析时间，探测时长；真视频抽帧做封面，
-                # 同名动态图（.h265/.venc + 同名图片）复用图片封面，不抽帧。
+                # 视频：容器 creation_time / mvhd·mdhd + 文件名日期先作为候选，
+                # 精确时刻与占位年份锚点分开记录，全局关联阶段再与同目录照片 EXIF 校验。
                 result["ts"] = parse_datetime(result["name"])
-                result["duration"] = probe_duration(
+                duration, v_precise, v_anchor = probe_video(
                     abs_path, params.get("ffprobe_exe"), params.get("ffmpeg_exe"))
+                result["duration"] = duration
+                result["_vprec"] = v_precise
+                result["_vanchor"] = v_anchor
                 stem = video_stem(rel_path, params["video_pair_suffixes"]).lower()
                 result["is_live"] = stem in params.get("live_stems", set())
                 reuse = (not regen and thumb_exists
@@ -828,15 +1051,20 @@ def process_file(task: tuple) -> dict:
             else:
                 with Image.open(abs_path) as raw:
                     exif = raw.getexif()
-                    dt_raw = exif_pick_datetime(exif)
+                    dt_cands = exif_datetime_candidates(exif)
+                    dt_raw = dt_cands[0] if dt_cands else None
                     result["ts"] = parse_datetime(dt_raw)
+                    make = str(exif.get(271, "")).strip("\x00 ")
+                    model = str(exif.get(272, "")).strip("\x00 ")
+                    result["camera"] = " ".join(x for x in (make, model) if x)
+                    p_precise, p_anchor = classify_local_dates(
+                        [parse_datetime(v) for v in dt_cands], result["camera"])
+                    result["_pexif"] = p_precise
+                    result["_pyear"] = p_anchor
                     gps = parse_gps(exif)
                     if gps and params["gps_datum"] == "gcj02":
                         gps = wgs84_to_gcj02(*gps)
                     result["gps"] = gps
-                    make = str(exif.get(271, "")).strip("\x00 ")
-                    model = str(exif.get(272, "")).strip("\x00 ")
-                    result["camera"] = " ".join(x for x in (make, model) if x)
 
                     # 详细 EXIF 在生成期一次性提取，写进静态 exif.json。
                     # 复用已打开的 raw，不再解码第二次。路由器上无 Pillow 时
@@ -866,6 +1094,136 @@ def process_file(task: tuple) -> dict:
     return result
 
 
+def resolve_dates(records: list[dict]) -> dict:
+    """统一拍摄时间：手机 EXIF（第一准确）> 精确相机 EXIF/容器 > 无效相机 EXIF 时 mmexport
+    > 同目录 EXIF 校验 > 年份锚点 > mtime。
+
+    - 手机 EXIF 直接采信，不受目录交叉校验改写；同目录参考簇也优先用手机 EXIF 建立。
+    - 精确候选做合理性过滤（2001..现在+1天）与占位过滤（1 月 1 日整点、相机 1 月 1 日全判无效），
+      多候选取最早可信值；非手机若与同目录主年份相差超过 1 年且有候选吻合目录，改用吻合候选。
+    - 占位 EXIF/creation_time 只当年月锚点；同目录有效照片 EXIF 主年份一致时用其代表时刻细化。
+    - 相机 EXIF 无效（如 2000:01:01 电池没电默认值）且文件名有 mmexport13 位时间戳时优先 mmexport，
+      目录年份兜底。不修改任何源文件，只写记录里的 ts。
+    """
+    import collections as _collections
+    import statistics as _statistics
+
+    # 1) 同目录有效照片 EXIF 簇（手机优先，其次相机；不收占位与 mmexport）
+    dir_phone: dict[str, list[int]] = {}
+    dir_other: dict[str, list[int]] = {}
+    for r in records:
+        if r["is_video"]:
+            continue
+        prec = r.pop("_pexif", None)
+        if prec is None:
+            prec, _ = classify_local_dates([r.get("ts")], r.get("camera", ""))
+        if not prec:
+            continue
+        bucket = dir_phone if is_phone_exif(r.get("camera", "")) else dir_other
+        d = os.path.dirname(r["rel"])
+        for t in prec:
+            if plausible_video_ts(t):
+                bucket.setdefault(d, []).append(t)
+    dir_photo = {d: (dir_phone[d] if d in dir_phone else dir_other[d])
+                 for d in set(dir_phone) | set(dir_other)}
+
+    dir_cluster: dict[str, tuple[int, int]] = {}
+    for d, ts_list in dir_photo.items():
+        years = _collections.Counter(_dt.datetime.fromtimestamp(t).year for t in ts_list)
+        main_year, _ = years.most_common(1)[0]
+        same = [t for t in ts_list if _dt.datetime.fromtimestamp(t).year == main_year]
+        rep = int(_statistics.median(same)) if same else int(_statistics.median(ts_list))
+        dir_cluster[d] = (main_year, rep)
+
+    stats = _collections.Counter()
+    for r in records:
+        d = os.path.dirname(r["rel"])
+        main_year, rep_ts = dir_cluster.get(d, (None, None))
+        dy = dir_year_anchor(r["rel"])
+        if r["is_video"]:
+            prec = list(r.pop("_vprec", None) or [])
+            anchor = r.pop("_vanchor", None)
+            name_ts = parse_datetime(r["name"])
+            if plausible_video_ts(name_ts):
+                prec.append(name_ts)
+            prec = [t for t in prec if plausible_video_ts(t)]
+            if prec:
+                chosen = min(prec)
+                cy = _dt.datetime.fromtimestamp(chosen).year
+                if main_year and abs(cy - main_year) > 1:
+                    consistent = [t for t in prec
+                                  if abs(_dt.datetime.fromtimestamp(t).year - main_year) <= 1]
+                    if consistent:
+                        chosen = min(consistent)
+                        stats["video_crosschecked"] += 1
+                    else:
+                        stats["video_precise_outlier"] += 1
+                else:
+                    stats["video_precise"] += 1
+                r["ts"] = chosen
+            elif rep_ts is not None:
+                # 占位年份 / 无容器时间：同目录有效照片 EXIF 优先（含冲突时）
+                r["ts"] = rep_ts
+                stats["video_dir_exif" + ("_anchor" if anchor else "")] += 1
+            elif anchor:
+                r["ts"] = anchor_to_ts(anchor)
+                stats["video_anchor_only"] += 1
+            elif dy:
+                r["ts"] = anchor_to_ts((dy, 1))
+                stats["video_dir_year"] += 1
+            else:
+                stats["video_mtime"] += 1  # 留给后续 mtime 兜底
+            continue
+
+        # 照片
+        exif_prec = r.pop("_pexif", None)
+        exif_anchor = r.pop("_pyear", None)
+        if exif_prec is None:
+            exif_prec, exif_anchor = classify_local_dates(
+                [r.get("ts")], r.get("camera", ""))
+        exif_prec = [t for t in exif_prec if plausible_video_ts(t)]
+        mm = mmexport_ts(r["name"])
+        if exif_prec and is_phone_exif(r.get("camera", "")):
+            # 手机 EXIF 第一准确：直接采信，不被目录簇 / 交叉校验改写
+            r["ts"] = min(exif_prec)
+            stats["photo_phone_exif"] += 1
+        elif exif_prec:
+            chosen = min(exif_prec)
+            cy = _dt.datetime.fromtimestamp(chosen).year
+            if main_year and abs(cy - main_year) > 1:
+                consistent = [t for t in exif_prec
+                              if abs(_dt.datetime.fromtimestamp(t).year - main_year) <= 1]
+                if consistent:
+                    chosen = min(consistent)
+                    stats["photo_crosschecked"] += 1
+                else:
+                    stats["photo_precise_outlier"] += 1
+            else:
+                stats["photo_exif"] += 1
+            r["ts"] = chosen
+        elif mm and (not exif_anchor or (dy and exif_anchor[0] != dy)):
+            # 相机 EXIF 无效（2000-01-01 默认日期等）→ mmexport 优先；
+            # 若占位年份与目录年份一致（人工补写），则仍以目录年份为准。
+            r["ts"] = mm
+            stats["photo_mmexport"] += 1
+        elif exif_anchor and main_year == exif_anchor[0] and rep_ts is not None:
+            # 手工按目录年份补的占位 EXIF：主年份吻合时用同目录真 EXIF 的代表时刻细化
+            r["ts"] = rep_ts
+            stats["photo_dir_exif_refine"] += 1
+        elif exif_anchor:
+            r["ts"] = anchor_to_ts(exif_anchor)
+            stats["photo_anchor_year"] += 1
+        elif rep_ts is not None:
+            r["ts"] = rep_ts
+            stats["photo_dir_exif"] += 1
+        elif dy:
+            r["ts"] = anchor_to_ts((dy, 1))
+            stats["photo_dir_year"] += 1
+        else:
+            stats["photo_mtime"] += 1
+    return stats
+
+
 # ---------------------------------------------------------------- 主流程
 def load_config(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
@@ -878,48 +1236,8 @@ def resolve(root: Path, value: str) -> Path:
 
 
 def resolve_paths(cfg_path: Path, cfg: dict, source_override: str | None = None) -> dict[str, Path]:
-    """解析所有路径。
-
-    关键规则：thumb / data / cache / recyclebin 都是"源目录内部的工作子目录"，
-    必须跟着实际源目录走。无论用 `--source` 覆盖还是改 config 的 `source_dir`，
-    它们都落在 `<实际源目录>/.cache/thumbnail`、`<实际源目录>/.albumdata` 等，
-    不会再留在旧的项目根下。
-
-    配置惯例：相对路径首段是源目录名（如 `05.photo`），解析时去掉首段，
-    其余拼到实际源目录上，从而支持 `.cache/thumbnail`、`.albumdata/recyclebin`
-    这类多级路径。写成绝对路径则视为用户显式指定，原样保留。
-    """
-    here = cfg_path.parent
-    root = resolve(here, cfg.get("project_root", "."))
-    source = resolve(here, source_override or cfg["source_dir"])
-    out = cfg.get("output", {})
-
-    def under_source(value: str | None, default: str) -> Path:
-        raw = value or default
-        p = Path(raw)
-        if p.is_absolute():
-            return p  # 用户显式指定的绝对路径，尊重配置
-        parts = p.parts
-        if len(parts) <= 1:
-            return source / p
-        return source.joinpath(*parts[1:])  # 去掉首段（源目录名）
-
-    data_dir = under_source(out.get("data_dir"), "05.photo/.albumdata")
-    cache_dir = under_source(out.get("cache_dir"), "05.photo/.cache")
-    favorites_file = under_source(
-        cfg.get("favorites_file"), "05.photo/.albumdata/favorites.txt"
-    )
-
-    return {
-        "root": root,
-        "source": source,
-        "thumb_dir": under_source(out.get("thumb_dir"), "05.photo/.cache/thumbnail"),
-        "data_dir": data_dir,
-        "cache_dir": cache_dir,
-        "recycle_dir": under_source(out.get("recyclebin_dir"), "05.photo/.albumdata/recyclebin"),
-        "site_dir": resolve(root, out.get("site_dir") or "site"),
-        "favorites_file": favorites_file,
-    }
+    """解析所有路径。统一委托给 path_config.AlbumPaths，避免各处重复拼接目录。"""
+    return pc.AlbumPaths.from_config(cfg_path, cfg=cfg, source_override=source_override).as_generator_dict()
 
 
 def pick_workers(cfg: dict, cli_workers: int | None) -> int:
@@ -942,13 +1260,15 @@ def decide_workers(cfg: dict, cli_workers: int | None) -> tuple[int, str]:
     return want, f"CPU {cpu} 核，使用默认 {want}"
 
 
-def scan_files(source: Path, cfg: dict) -> list[tuple[str, Path]]:
+def scan_files(source: Path, cfg: dict, on_progress=None) -> list[tuple[str, Path]]:
     scan = cfg["scan"]
     images = {e.lower() for e in scan["image_ext"]}
     videos = {e.lower() for e in scan["video_ext"]}
     exclusions = set(scan.get("exclude_dirs", []))
     found: list[tuple[str, Path]] = []
+    dirs_seen = 0
     for dirpath, dirnames, filenames in os.walk(source):
+        dirs_seen += 1
         dirnames[:] = [d for d in dirnames if d not in exclusions and not d.startswith(".")]
         for name in filenames:
             ext = Path(name).suffix.lower()
@@ -956,7 +1276,11 @@ def scan_files(source: Path, cfg: dict) -> list[tuple[str, Path]]:
                 abs_path = Path(dirpath) / name
                 rel = abs_path.relative_to(source).as_posix()
                 found.append((rel, abs_path))
+        if on_progress and dirs_seen % 100 == 0:
+            on_progress(dirs_seen, len(found))
     found.sort(key=lambda x: x[0])
+    if on_progress:
+        on_progress(dirs_seen, len(found))
     return found
 
 
@@ -1155,25 +1479,6 @@ def _cmdline_of(pid: int) -> str:
         return ""
 
 
-def write_serve_state(root: Path, source: Path, thumb_dir: Path, data_dir: Path,
-                      cache_dir: Path, site_dir: Path) -> Path:
-    """把本次生成解析出的真实路径写盘，供 serve.py 读取。
-
-    这样即使 `--source` 换了目录，手动 `python serve.py` 也能找到对应的
-    原图 / 缩略图 / 数据 / 缓存，不必每次重复传参。
-    """
-    state = {
-        "source": str(source),
-        "thumb": str(thumb_dir),
-        "data": str(data_dir),
-        "cache": str(cache_dir),
-        "site": str(site_dir),
-    }
-    path = root / "serve_state.json"
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
-
-
 def auto_start_server(root: Path, cfg: dict) -> None:
     """生成完成后自动拉起 serve.py；先停掉本相册旧进程以加载新代码/缓存头。"""
     srv = cfg.get("server", {})
@@ -1331,10 +1636,9 @@ def _resolve_trash_conflicts(source: Path, files: list[tuple[str, Path]],
         if meta is None:
             continue
         try:
-            now_fp = ix.file_fingerprint(abs_path)
+            same = bool(meta.get("fp") and ix.file_fingerprint_matches(meta["fp"], abs_path))
         except OSError:
             continue
-        same = bool(meta.get("fp") and now_fp == meta["fp"])
         if same:
             # 同一张照片被手动拷回：视为恢复，休眠的收藏/封面/标签保留
             src = recycle_dir / str(meta.get("trashRel") or meta.get("trash_rel") or rel)
@@ -1404,7 +1708,7 @@ def _normalize_rels_after_import(source: Path, data_dir: Path,
             continue
         if target in fps:
             try:
-                if ix.file_fingerprint(abs_t) != fps[target]:
+                if not ix.file_fingerprint_matches(fps[target], abs_t):
                     continue
             except OSError:
                 continue
@@ -1569,14 +1873,14 @@ def _generate_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="静态相册生成器")
     here = Path(__file__).resolve().parent
     parser.add_argument("--config", default=str(here / "config.json"), help="配置文件路径")
-    parser.add_argument("--source", default=None, help="照片源目录（覆盖 config.json 的 source_dir，相对路径相对 config 所在目录）")
+    parser.add_argument("--source", default=None, help="照片源目录（覆盖 timeecho.env 的 ALBUM_DIR，相对路径相对程序目录）")
     parser.add_argument("--force", action="store_true", help="完整重建：清断点、重新解析全部 EXIF 与索引；已有缩略图直接复用，除非同时传 --regen-thumbs")
     parser.add_argument("--regen-thumbs", action="store_true", help="只强制重新生成全部缩略图（EXIF 仍走增量，省时间）")
     parser.add_argument("--refresh-exif", action="store_true", help="只重新解析全部 EXIF，复用已有缩略图（补了 EXIF 元数据时用）")
     parser.add_argument("--workers", type=int, default=None, help="进程数（覆盖配置）")
     parser.add_argument("--no-serve", action="store_true", help="生成后不自动启动 serve.py")
     parser.add_argument("--progress-jsonl", default=None, metavar="FILE",
-                        help="把逐文件进度写成 JSONL（供网页导入工具轮询；不影响正常生成）")
+                        help="把逐文件进度写成 JSONL（供网页生成工具轮询；不影响正常生成）")
     parser.add_argument("--set-pwd", "--set_pwd", dest="set_pwd", action="store_true",
                         help="交互设置管理密码（输入两次；不接任何参数，避免特殊字符被 shell 解释）")
     parser.add_argument("--purge-recycle", action="store_true",
@@ -1585,7 +1889,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
                         help="保留 delete.json 记录，跳过彻底删除提示")
     args = parser.parse_args(argv)
 
-    # 网页导入工具进度通道：只在显式传 --progress-jsonl 时启用，不影响命令行常规运行。
+    # 网页生成工具进度通道：只在显式传 --progress-jsonl 时启用，不影响命令行常规运行。
     progress_path = Path(args.progress_jsonl).resolve() if args.progress_jsonl else None
     status_path = progress_path.with_name("import-status.json") if progress_path else None
     if progress_path:
@@ -1608,17 +1912,27 @@ def _generate_main(argv: list[str] | None = None) -> int:
     def emit_status(**fields) -> None:
         if not status_path:
             return
-        try:
-            cur = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
-        except Exception:  # noqa: BLE001
-            cur = {}
-        cur.update(fields)
-        tmp = status_path.with_suffix(status_path.suffix + ".tmp")
-        try:
-            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, status_path)
-        except OSError:
-            pass
+        # Windows 页面轮询读取时 os.replace 偶发 WinError 5/32，必须重试，
+        # 绝不能让状态写入异常中断整次导入。
+        for _ in range(40):
+            try:
+                cur = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
+            except Exception:  # noqa: BLE001
+                cur = {}
+            cur.update(fields)
+            cur["ts"] = time.time()
+            tmp = status_path.with_name(
+                f".{status_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            try:
+                tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, status_path)
+                return
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                time.sleep(0.05)
 
     if not ensure_dependencies():
         return 2
@@ -1628,9 +1942,15 @@ def _generate_main(argv: list[str] | None = None) -> int:
     paths = resolve_paths(cfg_path, cfg, args.source)
     root = paths["root"]
     source = paths["source"]
+    # --source 覆盖时同步 timeecho.env，保证 ALBUM_DIR 是相册目录的唯一真相。
+    if args.source:
+        pc.write_runtime_env(root, {pc.ENV_ALBUM_KEY: str(source)})
     if not source.is_dir():
         print(f"[error] 照片源目录不存在：{source}")
         return 1
+    emit_status(state="starting", phase="start", stage="启动", done=0, total=0,
+                pre_done=0, pre_total=0, scan_done=0, slow=None,
+                message="正在准备生成…")
 
     thumb_dir = paths["thumb_dir"]
     data_dir = paths["data_dir"]
@@ -1730,10 +2050,27 @@ def _generate_main(argv: list[str] | None = None) -> int:
     print(f"  缓存     {cache_dir}")
     print(f"  进程数   {workers}  ({reason})\n")
 
-    files = scan_files(source, cfg)
+    last_scan_emit = 0.0
+
+    def scan_progress(dirs: int, count: int) -> None:
+        nonlocal last_scan_emit
+        now = time.time()
+        if now - last_scan_emit < 0.4:
+            return
+        last_scan_emit = now
+        emit_status(state="running", phase="scan", stage="扫描文件",
+                    done=0, total=0, pre_done=0, pre_total=0, scan_done=count,
+                    slow={"name": "扫描文件", "pct": None, "done": count, "total": None},
+                    message=f"已扫描 {dirs} 个目录，{count} 个媒体文件")
+
+    files = scan_files(source, cfg, on_progress=scan_progress)
     print(f"  扫描到 {len(files)} 个媒体文件")
-    emit_status(state="running", stage="扫描完成", total=len(files),
-                reused=0, progress=0, process_started=None, message="正在解析照片…")
+    emit_status(state="running", phase="preprocess", stage="预处理",
+                total=len(files), done=0, reused=0, progress=0,
+                pre_total=len(files), pre_done=0, scan_done=len(files),
+                process_started=None,
+                slow={"name": "预处理", "pct": 0, "done": 0, "total": len(files)},
+                message=f"正在核对 {len(files):,} 个文件的缓存…")
     emit_event({"stage": "scan", "status": "info", "message": f"扫描到 {len(files)} 个媒体文件"})
     if not files:
         print("  没有可处理的文件，退出。")
@@ -1796,6 +2133,8 @@ def _generate_main(argv: list[str] | None = None) -> int:
 
     thumb_fp = zlib.crc32(thumb_fingerprint.encode("utf-8")) & 0xFFFFFFFF
     exif_fp = zlib.crc32(exif_fingerprint.encode("utf-8")) & 0xFFFFFFFF
+    # 拍摄时间算法升级时只重读元数据，不重画缩略图
+    date_fp = zlib.crc32(b"date-v4-20261230-phone-exif-first") & 0xFFFFFFFF
     # fp 是缩略图 URL 的版本号：视频封面/时长逻辑变了也要让浏览器刷新缓存。
     fp = zlib.crc32(f"{thumb_fp}|{video_fp}".encode("utf-8")) & 0xFFFFFFFF
 
@@ -1804,6 +2143,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
     # 只有 --regen-thumbs 或缩略图配置变更才会全量重生，逐文件仍按 mtime/缺失判断。
     need_thumb_regen = bool(args.regen_thumbs)
     need_video_reparse = False  # 视频配置变化时只重解析视频（抽封面 + 时长）
+    need_date_reparse = False   # 拍摄时间算法变化时只重读 EXIF/creation_time，复用缩略图
     cache: dict[str, dict] = {}
     checkpoint_path = cache_dir / "checkpoint.jsonl"
     # raw_cache: rel -> {key, raw}，中断时已解析的逐文件结果（不含全局关联）
@@ -1826,6 +2166,9 @@ def _generate_main(argv: list[str] | None = None) -> int:
             if loaded.get("_video_fp") != video_fp:
                 need_video_reparse = True
                 print("  检测到视频配置变更：将重新提取视频封面与时长\n")
+            if loaded.get("_date_fp") != date_fp:
+                need_date_reparse = True
+                print("  检测到拍摄时间算法变更：将重新解析 EXIF / 视频创建时间（缩略图复用）\n")
             cache = loaded.get("files", {})
         except Exception:
             cache = {}
@@ -1838,7 +2181,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
                 raw_cache[rec["rel"]] = rec
             except Exception:
                 continue  # 断电可能损坏最后一行，跳过
-        if need_thumb_regen or need_exif_reparse or need_video_reparse:
+        if need_thumb_regen or need_exif_reparse or need_video_reparse or need_date_reparse:
             raw_cache = {}  # 配置变了，旧断点结果不可信
         elif raw_cache:
             print(f"  从断点恢复 {len(raw_cache)} 条已解析记录（缩略图与 EXIF 复用）\n")
@@ -1878,7 +2221,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
     cached_count = 0
     done_count = 0
     failed_count = 0
-    for rel, abs_path in files:
+    for pre_idx, (rel, abs_path) in enumerate(files):
         st = abs_path.stat()
         key = f"{rel}|{st.st_mtime_ns}|{st.st_size}"
         cached = cache.get(rel)
@@ -1900,7 +2243,8 @@ def _generate_main(argv: list[str] | None = None) -> int:
         # 连 EXIF 都不重读。这是最常见的路径。
         if (cached and not key_changed and cached.get("meta")
                 and not need_exif_reparse and not need_thumb_regen and thumb_ok
-                and not video_force and not meta_lacks_video and not meta_lacks_detail):
+                and not video_force and not need_date_reparse
+                and not meta_lacks_video and not meta_lacks_detail):
             meta = dict(cached["meta"])
             meta["rel"] = rel
             meta["name"] = os.path.basename(rel)
@@ -1908,13 +2252,13 @@ def _generate_main(argv: list[str] | None = None) -> int:
             reused.append(meta)
             cached_count += 1
             if cached_count % 200 == 0:
-                emit_status(cached=cached_count)
                 emit_event({"stage": "cache", "status": "cached", "count": cached_count,
                             "message": "复用已有缓存"})
             continue
         raw_rec = raw_cache.get(rel)
         if (raw_rec and raw_rec.get("key") == key and raw_rec.get("raw")
-                and not need_exif_reparse and not need_thumb_regen and not video_force):
+                and not need_exif_reparse and not need_thumb_regen
+                and not video_force and not need_date_reparse):
             # 断点命中：复用已解析的 EXIF/缩略图，但全局关联照常重跑
             raw = dict(raw_rec["raw"])
             raw["rel"] = rel
@@ -1925,7 +2269,6 @@ def _generate_main(argv: list[str] | None = None) -> int:
             cached_count += 1
             done_count += 1
             if cached_count % 200 == 0:
-                emit_status(cached=cached_count, done=done_count)
                 emit_event({"stage": "cache", "status": "cached", "count": cached_count,
                             "file": rel, "message": "断点复用"})
             continue
@@ -1975,11 +2318,25 @@ def _generate_main(argv: list[str] | None = None) -> int:
                 },
             )
         )
+        # 预处理是增量导入最容易被误认为「卡住」的阶段（逐文件 stat + 比对缓存），
+        # 按文件数实时上报外环进度，内核保持文件处理进度 0/总数。
+        pre_done = pre_idx + 1
+        if pre_done % 200 == 0 or pre_done == len(files):
+            emit_status(phase="preprocess", stage="预处理",
+                        cached=cached_count, done=0, total=len(files),
+                        reused=0, progress=0, process_started=None,
+                        pre_done=pre_done, pre_total=len(files),
+                        slow={"name": "预处理",
+                              "pct": round(pre_done / max(1, len(files)) * 100, 1),
+                              "done": pre_done, "total": len(files)},
+                        message=f"正在核对缓存与文件 {pre_done:,}/{len(files):,}")
 
-    emit_status(cached=cached_count, done=done_count,
+    emit_status(state="running", phase="process", stage="解析 EXIF / 生成缩略图",
+                cached=cached_count, done=done_count,
                 reused=len(reused), progress=done_count + len(reused),
-                process_started=time.time(),
-                stage="解析 EXIF / 生成缩略图", message="正在处理照片…")
+                pre_done=len(files), pre_total=len(files),
+                process_started=time.time(), slow=None,
+                message="正在处理照片…")
     emit_event({"stage": "process", "status": "info", "message": f"需处理 {len(tasks)} 个文件"})
     print(f"  完整缓存复用 {len(reused)} 个 · 断点恢复 {resumed} 个 · 需处理 {len(tasks)} 个")
     print(f"  缩略图：{'全部强制重生' if need_thumb_regen else 'mtime 变了才重生 / 否则复用'} · "
@@ -2025,7 +2382,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
                             "message": result.get("error", ""),
                         })
                     if done_count % 20 == 0 or done_count == len(tasks):
-                        emit_status(done=done_count, failed=failed_count,
+                        emit_status(phase="process", done=done_count, failed=failed_count,
                                     reused=len(reused), progress=done_count + len(reused))
                     if result.get("error"):
                         log_issue("ERROR", result["rel"], result["error"],
@@ -2048,11 +2405,13 @@ def _generate_main(argv: list[str] | None = None) -> int:
         err_log.close()
         bar.close()
 
-        # 所有照片已处理完毕，立刻标记完成，避免索引落盘期间界面一直显示「正在处理」。
-        # 索引写入失败时进程会非 0 退出，serve.py 会把状态改回 error。
-        emit_status(state="done", stage="完成", done=done_count, cached=cached_count,
+        # 照片处理完毕，进入索引写入阶段；外环显示该收尾阶段（不确定百分比时旋转），
+        # 真正 done 留到所有输出落盘之后再写，避免进度提前归满却仍卡在写盘。
+        emit_status(state="running", phase="write", stage="写入索引",
+                    done=done_count, cached=cached_count,
                     failed=failed_count, reused=len(reused),
-                    progress=done_count + len(reused), finished=time.time(),
+                    progress=done_count + len(reused), finished=None,
+                    slow={"name": "写入索引", "pct": None, "done": 0, "total": None},
                     message="照片处理完成，正在写入索引…")
 
         failed = [r for r in processed if r.get("error")]
@@ -2064,9 +2423,11 @@ def _generate_main(argv: list[str] | None = None) -> int:
 
     all_records = reused + [r for r in processed if not r.get("error")]
     records = list(all_records)
-    emit_status(stage="写入索引", done=done_count, cached=cached_count,
+    emit_status(phase="write", stage="写入索引", done=done_count, cached=cached_count,
                 failed=failed_count, reused=len(reused),
-                progress=done_count + len(reused), message="正在写入索引与缩略图映射…")
+                progress=done_count + len(reused),
+                slow={"name": "写入索引", "pct": None, "done": 0, "total": None},
+                message="正在写入索引与缩略图映射…")
     emit_event({"stage": "index", "status": "info", "message": "正在写入索引"})
 
     # 视频配对分两类：
@@ -2094,6 +2455,10 @@ def _generate_main(argv: list[str] | None = None) -> int:
             live_count += 1
     if live_count:
         records = [r for r in records if not r.get("drop")]
+
+    # 合理性过滤 + 年份锚点 + 同目录照片 EXIF 交叉校验（只读元数据，不改源文件）
+    date_stats = resolve_dates(records)
+    print("  拍摄时间来源：" + " · ".join(f"{k}={v}" for k, v in sorted(date_stats.items())))
 
     # 时间兜底必须早于 GPS 最近邻：无配对、文件名为哈希的视频要靠 mtime 得到 ts
     for r in records:
@@ -2260,7 +2625,7 @@ def _generate_main(argv: list[str] | None = None) -> int:
     cache_path.write_text(
         json.dumps(
             {"_fingerprint": fp, "_thumb_fp": thumb_fp, "_exif_fp": exif_fp,
-             "_video_fp": video_fp, "files": cache},
+             "_video_fp": video_fp, "_date_fp": date_fp, "files": cache},
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -2277,10 +2642,10 @@ def _generate_main(argv: list[str] | None = None) -> int:
     # site/ 是唯一的前端真相，直接改它即可；生成流程不再用模板覆盖，
     # 避免把用户对 site/ 的改动（品牌字 / UI 等）冲掉。
     site_dir.mkdir(parents=True, exist_ok=True)
-    write_serve_state(root, source, thumb_dir, data_dir, cache_dir, site_dir)
-    emit_status(state="done", stage="完成", done=done_count, cached=cached_count,
+    emit_status(state="done", phase="done", stage="完成", done=done_count, cached=cached_count,
                 failed=failed_count, reused=len(reused),
-                progress=done_count + len(reused), finished=time.time(), message="导入完成")
+                progress=done_count + len(reused), finished=time.time(),
+                slow=None, message="导入完成")
     emit_event({"stage": "done", "status": "done", "message": "导入完成"})
 
     print("\n  生成完成：")

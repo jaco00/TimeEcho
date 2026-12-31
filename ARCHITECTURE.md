@@ -4,6 +4,25 @@
 
 ---
 
+## 0. 术语规范：album_dir 与 raw_dir
+
+文档、代码注释、工具界面与备份清单统一使用以下两个目录术语：
+
+| 术语 | 定义 | 代码 / 配置中的对应 |
+|---|---|---|
+| `album_dir`（相册目录） | **TimeEcho 读取并展示的目录**。含原图/压缩产物、`.albumdata/`（持久化）与 `.cache/`（派生）；`/photos/`、`/thumb/`、`/data/` 均从该目录取数。生成端一次性生成后整目录复制到展示端。 | `timeecho.env` 的 `ALBUM_DIR`（唯一真相）、`gen_album.py --source`、`serve.py --source`、Linux UCI `album_dir` |
+| `raw_dir`（原始文件目录 / RAW 源目录） | **未压缩的原始照片/视频所在目录**，是批量压缩的输入、备份校验的比对源。展示端不读取也不写入它（仅当用户确认「移动文件」时，源片会被移入 `raw_dir` 内）。 | `config.json` 的 `raw_source_dir`、`/api/tools/capabilities` 的 `rawSource`、压缩页 `#cmpSource`、备份页 `#bkSource` |
+
+配套相对路径术语：
+
+- `album_rel`：相对 `album_dir` 的路径，例如 `2011/IMG_1289.h265.mp4`，是相册内文件的唯一路径。
+- `source_rel`：相对 `raw_dir` 的路径，例如 `2026/iphone17/UCNV5711.MP4`，是原始文件在 RAW 目录内的位置。
+- **两者不要求相同**：批量压缩按 `--list-file` 第一列 `source_rel` 在 `raw_dir` 找输入，按可选第二列 `album_rel` 决定 `album_dir` 内的产物路径；备份校验中 `EXACT` 通常是同目录同主名（仅扩展名不同），`MATCHED` 则是源文件移动过、`album_rel` 与 `source_rel` 目录或主名不同的情况。
+
+> 约定：新文档与注释一律用 `album_dir` / `raw_dir`；`ALBUM_DIR` 是 `timeecho.env` 中的实际键名，`raw_source_dir` 是 `config.json` 中的实际键名。
+
+---
+
 ## 1. 架构总览
 
 一套个人照片相册：**Windows 上生成一次，把整个相册目录复制到展示端只读浏览**。展示端可以是 Windows 本机、NAS、路由器或任意能跑 Python 的设备。
@@ -51,7 +70,7 @@
 ├── AGENTS.md                     AI Agent 开发约定
 ├── config.json                   工具配置（路径、尺寸、地点库、相册规则）
 ├── gen_album.py                  生成器：扫描 → 解析 → 缩略图 → 数据
-├── serve.py                      Python HTTP 服务（标准库）+ 管理接口 / 导入工具接口
+├── serve.py                      Python HTTP 服务（标准库）+ 管理接口 / 生成工具接口
 ├── initalbum.py                  独立 CLI：初始化相册目录 + 写配置 + 设置 / 清空管理密码（不经过网页）
 ├── exif_read.py                  详细 EXIF 解析（生成期写 exif.json，服务端兜底共用）
 ├── geo_names.py                  离线 GPS → 城市
@@ -94,7 +113,7 @@
         └── runtime-status.json / deps-status.json / model-status.json
                                    运行环境在线安装状态
 
-注：serve_state.json 在**程序目录**（不在相册目录），记录服务端解析出的真实路径。
+注：`timeecho.env` 与 `config.json` 在**程序目录**（不在相册目录）；`timeecho.env` 的 `ALBUM_DIR` 是相册目录的唯一真相。
 ```
 
 ---
@@ -149,7 +168,7 @@
 | `checkpoint.jsonl` | 生成中的断点记录，全部成功后自动删除 |
 | `errors.log` | 失败/警告明细，按图片路径逐条记录 |
 
-`serve_state.json` 在**程序目录**，记录服务端解析出的真实路径，不随相册数据存放。
+`timeecho.env` 在**程序目录**，其 `ALBUM_DIR` 是相册目录的唯一真相，不随相册数据存放；`config.json` 只放行为参数，程序目录自动取两者所在目录。
 
 ### 2.3 一份主数据，三个视图
 
@@ -250,9 +269,13 @@
 
 ### 4.5 输出路径规则
 
-`--source`（或 config 的 `source_dir`）指向哪个目录，数据就写在那个目录的 `.albumdata/`（持久化）和 `.cache/`（含 `thumbnail/` 缩略图），不会留在项目根。配置里的路径首段是源目录名（如 `05.photo`），解析时去掉首段、其余拼到实际源目录，所以换 `--source` 时两级路径都能跟着走。只有写成**绝对路径**时才固定不动。`site/` 始终留在项目根，不随源目录移动。
+`timeecho.env` 的 `ALBUM_DIR`（即 `album_dir`，也可通过 `--source` 同步写入）指向哪个目录，数据就写在那个目录的 `.albumdata/`（持久化）和 `.cache/`（含 `thumbnail/` 缩略图），不会留在项目根。用户只需配置 `ALBUM_DIR` 这一个路径；`output` 与 `favorites_file` 的相对路径直接相对 `album_dir`（如 `.cache/thumbnail`、`.albumdata/recyclebin`），不要重复写目录名。只有写成**绝对路径**时才固定不动。`site/` 始终留在项目根，不随源目录移动。
 
-生成器把本次真实路径写入项目根 `serve_state.json`，服务启动优先读它，因此原图、缩略图、数据三处路径始终一致。
+备份校验生成的文本备份包（`backup_*.zip`）属于非持久化派生数据，落在 `<album_dir>/.cache/backup`（`AlbumPaths.backup_dir`），且只保留最新一个；`photo_list_*.json` 仍留在 `.albumdata`，供批量压缩按列表导入。
+
+所有目录组合统一走 `path_config.AlbumPaths`（`from_config` / `compose`，附 `data_file()` / `cache_file()` / `tool_file()` / `ensure_dirs()`），`initalbum.py`、`gen_album.py`、`serve.py` 都通过它取目录，不再各自拼接 `.albumdata` / `.cache`；旧配置首段带源目录名（如 `05.photo/.cache/thumbnail`）仍兼容，解析时自动去掉。`timeecho.env` 的 `ALBUM_DIR` 是相册目录的唯一真相，其余路径全部由它按 `config.json` 派生；程序目录由 `__file__` 自动推导，无需配置。
+
+生成器在 `--source` 覆盖时同步 `timeecho.env` 的 `ALBUM_DIR`，服务启动只读这一处，因此原图、缩略图、数据三处路径始终一致。
 
 ---
 
@@ -282,11 +305,11 @@
 
 ### 6.1 鉴权
 
-- `python initalbum.py` 是初始化的**唯一推荐入口**：独立 CLI、必须 tty。依次做三件事：① 交互输入相册目录（回车沿用当前），校验存在；② 原子写 `serve_state.json` 的 source/thumb/data/cache/site 五条路径，并同步 `config.json` 的 `source_dir`，建 `.albumdata` / `.cache/thumbnail` 骨架；③ 交互输两次密码，PBKDF2-HMAC-SHA256 + 随机盐原子写 `<相册目录>/.albumdata/admin.json`，直接回车 = 不设密码 = 管理模式关闭。`gen_album.py --set-pwd` 仅作旧版兼容保留，网页从不调用它（该参数明确拒绝非 tty / 管道）。
+- `python initalbum.py` 是初始化的**唯一推荐入口**：独立 CLI、必须 tty。依次做三件事：① 交互输入相册目录（回车沿用当前），校验存在；② 缺少 `config.json` 时先从 `config.example.json` 生成，再把 `ALBUM_DIR` 原子写入 `timeecho.env`（已有配置的其他字段/注释保留）；建 `.albumdata` / `.cache/thumbnail` 骨架；③ 交互输两次密码，PBKDF2-HMAC-SHA256 + 随机盐原子写 `<相册目录>/.albumdata/admin.json`，直接回车 = 不设密码 = 管理模式关闭。`gen_album.py --set-pwd` 仅作旧版兼容保留，网页从不调用它（该参数明确拒绝非 tty / 管道）。
 - 未设置密码时 `_admin_enabled()` 为 false，工具页不拦截（否则会死锁：没密码进不了页面设密码），并提示运行 `python initalbum.py`；已设置后所有工具接口都要管理模式 Cookie。
 - 登录校验用 `hmac.compare_digest`；签名 Cookie 12 小时有效，错 5 次锁 60 秒。前端状态不能当安全边界，所有接口在服务端校验。
 - 接口：`/api/admin/{session,login,logout,download,recycle,restore,cover}`，同源 Cookie 鉴权。`admin.json` 静态访问返回 404。写持久化文件（`delete.json` / `cover.json`）都要加锁（`ThreadingHTTPServer` 多线程）并原子替换。
-- 顶栏锁头是模式状态指示：未登录 🔒「管理」（title「管理模式 · 需输入密码」），登录后 🔓「管理」（title「退出管理模式」、`aria-pressed=true`、回收站 tab 出现）。再点同一个按钮直接 `doLogout()` 退出（合上锁头、清除选择、隐藏回收站），下次进入仍要密码。`syncAdminButton()` 必须在登录/退出/会话恢复三处都调用，避免锁头与 `state.admin` 不同步。
+- 顶栏锁头是模式状态指示：未登录为单色线性合锁 `#i-lock` +「管理」（title「管理模式 · 需输入密码」），登录后为单色线性开锁 `#i-lock-open` + 绿色状态点 +「管理」（title「退出管理模式」、`aria-pressed=true`、回收站 tab 出现）；不再使用黄色 emoji 锁头，也不用眼睛图标表示开锁状态。再点同一个按钮直接 `doLogout()` 退出（合上锁头、清除选择、隐藏回收站），下次进入仍要密码。`syncAdminButton()` 必须在登录/退出/会话恢复三处都调用，仅更新 `.admin-label` 文案与 `use[href]`，避免把文字写进绿色状态点或让锁头与 `state.admin` 不同步。
 
 ### 6.2 软删除与回收站
 
@@ -324,9 +347,9 @@ ZIP_STORED 流式打包（不压缩 AVIF/JPG，省路由器 CPU），上限 500 
 
 ---
 
-## 7. 相册导入工具（网页）
+## 7. 相册生成工具（网页）
 
-侧栏「工具 → 相册导入工具」把生成器搬进网页，但**职责边界不变**：
+侧栏「工具 → 相册生成工具」把生成器搬进网页，但**职责边界不变**：
 
 - **进程边界**：`serve.py` 是唯一 HTTP 监听者，常驻；`gen_album.py` 是它用 `subprocess.Popen` 拉起的独立进程，负责扫描 / EXIF / 缩略图 / 写索引。网页启动的实例**必须带 `--no-serve`**——命令行直接跑生成器仍会 `auto_start_server()` 杀掉旧 `serve.py` 再拉起新的，网页绝不能走这条路径。
 - **能力检测**：`GET /api/tools/capabilities` 返回服务端 `platform.system()`、生成器路径、是否可用、当前源目录、默认进程数、管理状态。置灰依据是**服务端系统**，不是浏览器 UA；接口缺失（例如只拷了静态页）同样置灰。
@@ -336,34 +359,48 @@ ZIP_STORED 流式打包（不压缩 AVIF/JPG，省路由器 CPU），上限 500 
 - **停止**：`POST /api/tools/cancel` 终止整个进程组（Windows `taskkill /T /F`，POSIX `killpg`），状态写 `cancelled`。checkpoint + 缩略图 mtime/size 复用保证下次增量续跑，不会重复处理已完成照片。
 - **完成**：生成器在**处理循环结束的瞬间**就写 `state=done`（此时仍在写索引，message 显示「正在写入索引…」），避免进度条满了还显示「正在处理」；若随后索引落盘失败、进程非 0 退出，serve.py 会把状态纠正为 `error`。进程退出后清 `/api/storage` 与 Info 缓存，前端刷新计数与磁盘条。相册目录由 `initalbum.py` 固定，生成器只会用 `self.photos`，不会换目录。新索引落盘后 serve.py 每次请求都直接读 `.cache` 文件，**无需重启**；当前页内存里的旧列表则在用户离开工具页回相册时由前端自动 reload 一次。
 - **权限**：已设密码时全部工具接口需管理模式 Cookie；未设密码时工具页开放并显示 `python initalbum.py` 引导，避免死锁。密码设置只在独立 CLI，绝不经过网页。
-- **目录锁定**：`/api/tools/start` 只认服务端 `self.photos`（来自 `serve_state.json`），忽略请求体里的 `source`；`capabilities.source` 回传前端仅作只读展示。原因是 `admin.json` 在相册目录内、Cookie 用它的 hash 签名——允许网页改目录等于绕过鉴权（换到无密码目录即关闭管理模式，换到别的目录即当前 Cookie 失效）。工具页输入框 `readonly`，更换目录必须重新运行 `python initalbum.py`。
+- **目录锁定**：`/api/tools/start` 只认服务端 `self.photos`（来自 `timeecho.env` 的 `ALBUM_DIR`），忽略请求体里的 `source`；`capabilities.source` 回传前端仅作只读展示。原因是 `admin.json` 在相册目录内、Cookie 用它的 hash 签名——允许网页改目录等于绕过鉴权（换到无密码目录即关闭管理模式，换到别的目录即当前 Cookie 失效）。工具页输入框 `readonly`，更换目录必须重新运行 `python initalbum.py`。
 
 ### 7.1 批量压缩转码工具（网页）
 
 侧栏「工具 → 批量压缩转码工具」把 `media_transcode.py` 搬进网页，同样遵守「serve.py 独占 HTTP」：
 
 - **双模式**：脚本默认就是命令行工具，默认输出 shell 进度条（`ConsoleUI` 两行原地刷新，视频另有胶囊进度）。网页调用额外传 `--quiet --progress-jsonl <path> --progress-status <path>`：`--quiet` 吞掉常规 stdout（只留 stderr 错误），JSONL sink 写自己的文件不受影响；不传这些参数时脚本行为与纯命令行完全一致。
-- **顺序**：脚本 `execute()` 先并发跑图片，再串行跑视频，与页面「阶段 1 图片 → 阶段 2 视频」一致。图片阶段只有整体进度条，视频阶段有整体进度 + 当前视频单独进度（`ffmpeg -stats` → `PROGRESS_RE` → `video_update`）。图片并发由页面「图片并发线程」（默认 8，1–16）经 `workers` → `--workers` 控制，与导入工具一致；视频固定串行 1 路。`JsonlProgress.video_start` 不能同时传 `name=` 和 `**self.current`，否则 `_event` 会因重复关键字让所有视频失败（已修复）。
+- **顺序**：脚本 `execute()` 先并发跑图片，再串行跑视频，与页面「阶段 1 图片 → 阶段 2 视频」一致。图片阶段只有整体进度条，视频阶段有整体进度 + 当前视频单独进度（`ffmpeg -stats` → `PROGRESS_RE` → `video_update`）。图片并发由页面「图片并发线程」（默认 8，1–16）经 `workers` → `--workers` 控制，与生成工具一致；视频固定串行 1 路。`JsonlProgress.video_start` 不能同时传 `name=` 和 `**self.current`，否则 `_event` 会因重复关键字让所有视频失败（已修复）。
 - **质量参数**：编码器的参数名与默认值全部来自 `tools.json` 的 `template_parameters`（cpu=CRF 23 / qsv=QUALITY 21 / nvenc=CQ 25 / vcn=QP 25；图片 avifenc=QUALITY 85 / magick=QUALITY 80）。`/api/tools/transcode-config` 读配置回传前端；网页分别提交 `imageQualities: {avifenc, magick}`，`serve.py` 转成可重复的 `--image-quality-tool TOOL=N`，`Config.set_param_overrides()` 只改本次运行的命令表，绝不写回 `tools.json`。旧的 `--image-quality N` 仍保留为覆盖所有图片工具的兼容入口。`--jobs 1` 写死在 avifenc 模板里，并发只由 `--workers` 控制。
 - **图片工具链**：`tools.json` 只保留 `avifenc` 与 `magick`，`nconvert` 已从配置移除（exe 留在 bin 备用）。`magick.format` 覆盖 HEIC/HEIF/JXL/JPX/JP2/J2K/JPC/JPM/JPT/TIFF/WebP/BMP 与 RAW；`GEN_PHOTO_EXTS` 同步登记 JPX 家族，避免反查清单时漏掉。
 - **执行命令**：勾选「显示执行命令」后，`--show-details` 让 `emit_detail_note()` 把命令预览和每条实际命令写进 JSONL `note` 事件；`--quiet` 只吞 stdout，不影响 JSONL，页面据此在明细下方展示命令日志。
 - **进程与状态**：`serve.py` 用 `Popen` 启脚本，`--yes --no-pause --quiet --mode all`，stdout/stderr 进 `.cache/tools/transcode.log`。脚本原子写 `transcode-status.json`（含 `started` 与每次刷新的 `ts`）+ 追加 `transcode-progress.jsonl`（事件：start / phase / file / video / done），前端轮询 `/api/tools/transcode-status` 回传状态 + 尾部 200 条事件；停止走 `taskkill /T /F`。状态文件在相册目录 `.cache/tools/`，不污染 `.albumdata/`，所以重启服务后仍会存在。任务在独立进程跑，**关页面不中断**。启动接口回传 `started`，前端存 `localStorage.pa_trans_job`；重开页面时按 `started` 认领自己的上次任务（`isMyLastJob`），已结束也回显最终结果。服务端重启会丢进程句柄，此时用状态快照 `ts` 是否新鲜（<15 秒）判断脚本仍活跃，避免把在跑的任务误判成结束。不认识且没在跑的旧任务不显示，避免把上次结果当成本次运行。
-- **权限与目录**：与管理工具共用鉴权；源目录和输出目录都由用户在页面选（服务端只读扫描，不读客户端文件）。输出目录默认 `self.photos`，允许管理态传入 `destination` 改成任意已存在的服务端目录，服务端 `resolve()` 后校验存在性并拒绝与源目录相同；状态文件仍固定写相册目录 `.cache/tools/`，避免前端轮询路径漂移。导入工具的 `source` 依旧强制取 `self.photos`，不可网页改。
+- **权限与目录**：与管理工具共用鉴权；源目录和输出目录都由用户在页面选（服务端只读扫描，不读客户端文件）。输出目录默认 `self.photos`，允许管理态传入 `destination` 改成任意已存在的服务端目录，服务端 `resolve()` 后校验存在性并拒绝与源目录相同；状态文件仍固定写相册目录 `.cache/tools/`，避免前端轮询路径漂移。生成工具的 `source` 依旧强制取 `self.photos`，不可网页改。
+
+### 7.2 备份校验与恢复工具（`backup_sync.py`）
+
+入口在批量压缩工具页内（`#cmpBackupEntry`），仅文本数据与源文件目录结构调整，不碰照片内容与索引：
+
+- **产物清单**：`JsonlProgress.file()` 在网页转码每成功一个文件时，向**输出目录**追加 `album_manifest.jsonl`（每行：`album_rel / source_rel / source_size / source_hash / source_ext / out_size / tool / ts`）；`source_hash` 是 `blake3_sample.sample_hash(t.src)`，与原图采样指纹一致。旧文件没有清单时走 EXIF 链路。
+- **源索引**：`BackupManager.build_source_index()` 只 `stat` 建 `(文件名小写, 大小) -> [Path]` 与 `rel_lower -> Path`；仅冲突键或后续精确验证时才算 `blake3-sample-v1-25-50-75-90-16384` 并缓存到 `hash_cache`。
+- **EXIF 读取**：图片用 `read_xmp_fields()` 读文件头尾各 96KB 的 `<TimeEcho:*>` XMP；视频由 `ffmpeg -metadata` 写入 MP4 `udta` 自定义原子，不是 XMP 文本，必须用 `read_meta_fields()` 在 XMP 字段不完整时回退 `read_video_tags()`（`bin/ffprobe.exe -show_format`）。缺了这一步会把全部转码视频误判为 `INVALID`。
+- **匹配链路**：EXIF（`TimeEcho:Hash / SourceSize / SourceFormat`）优先，按相册 rel 同目录 + 同主名 + `SourceFormat` 推导源路径，先查同路径再查全局 `(文件名, 大小)` 索引；若推导名落空（如源目录里已是同名 `.h265.mp4`），再用 `by_size` 大小桶懒算采样指纹兜底；EXIF 缺失时按 `album_rel` 查 `album_manifest.jsonl` 走独立链路；两者身份不同记 `CONFLICT`。对未转码、无元数据的原样文件，另用「同相对路径 + 同大小 + 同采样指纹」判 `EXACT`（`match_basis=同路径同指纹（原样文件）`），不做任何移动。状态分 `EXACT / MATCHED / MISSING / AMBIGUOUS / CONFLICT / INVALID`，只有 `MATCHED` 入移动列表，目标 = 相册相对目录 + 命中源文件名；`_finalize()` 判同路径时主名也会剥掉 `.h265 / .venc / .h264` 尾巴。
+- **移动与备份**：`execute_moves()` 执行前逐条复核（源存在、大小/hash 未变、目标不存在、无重复目标、无链式冲突、不越界），用 `os.rename` 绝不覆盖，并写 `.albumdata/backup-move-undo-*.json`；`write_photo_list()` 输出 `.albumdata/photo_list_*.json`；`export_backup()` 只打包 `photo_list_*.json` + `favorites.txt / cover.json / private.txt` 为纯文本 zip，不含照片、缩略图、`layout.bin` 或临时 `moves.json`。
+- **快速校验模式**：`POST /api/tools/backup-scan` 可传 `quick=true`（`#bkQuick`）。源索引后按 `(目录小写, 去编码尾巴主名小写)` 建 `quick_index`，相册文件若为 `.avif` 或 `.venc/.h265/.h264.mp4` 标准产物，且同 rel 下恰有一个合法输入后缀的源文件（`.jxl/.HEIC/.JPG… → .avif`、`.MOV/.AVI/.mp4/.3gp… → .*.mp4`；同后缀或同编码尾巴不算转换对），直接判 `EXACT`（`match_basis=快速校验（同 rel + 后缀符合）`，`source_hash` 留空），跳过 EXIF 读取与指纹计算；多候选、无候选或非标准产物全部回退完整逻辑。全量真实库 70,963 相册文件实测 13.3 秒（完整模式 464.6 秒），快速命中 70,254、完整回退 709、异常 0。
+- **进度与接口**：状态写 `.albumdata/backup-status.json`；`POST /api/tools/backup-scan|cancel|move|export`、`GET /api/tools/backup-status|result|download`；页面内进度条与双环 `#taskHud` 共用同一状态。
+- **INVALID 修复（`repair_invalid.py`）**：独立两阶段 CLI，不动相册生成工具职责。阶段 1 读 `backup-result.json` 的 INVALID 项，按「同主名」在 RAW 源目录建索引并列出全部候选（同目录、同类型优先；无不同扩展名候选时，允许「同相对路径、同扩展名」的原样源文件兜底，如 `File003.3gp → File003.venc.mp4`，`tools.json` 已为 ffmpeg 注册 `.3gp`），命令行输出 OSC 8 可点击链接 + 生成 `.cache/tools/repair-review.html` 鼠标核对页与 `repair-plan.json`；阶段 2 `--run` 用户确认后复用 `media_transcode.cmds_for()` 转成 `.avif` / `.venc.mp4`，用 `te_metadata.stamp_avif_xmp()` 或 `add_video_metadata()` 写 `TimeEcho:*`，校验产物 Hash 完整后追加 `album_manifest.jsonl`，最后才通过 `/api/admin/recycle`（或本地 `.albumdata/recyclebin` + `delete.json` 兜底）把旧 `.JPG / .3gp` 移入回收站；失败或目标已存在时绝不动原文件。
 
 ---
 
 ## 8. 配置参考
 
-`config.json` 在项目根；除 `initalbum.py` 初始化时同步 `source_dir` 外，`gen_album.py` 与 `serve.py` 只读不写，可以放心改。仓库提供 `config.example.json` 作为脱敏模板，发布时不要把真实 `config.json` 入库，见 README。
+`timeecho.env` 与 `config.json` 都在项目根（程序目录）：`timeecho.env` 只保存 `ALBUM_DIR`（即 `album_dir`，唯一真相），模板为 `timeecho.env.example`；`config.json` 只保存行为参数，其中除 `serve.py` 在用户执行照片压缩或备份校验后自动写入 `raw_source_dir`（即 `raw_dir`）外，`gen_album.py` 与 `serve.py` 只读不写，可以放心改。术语定义见 §0。仓库提供 `config.example.json` 作为脱敏模板：Windows 端由 `initalbum.py` 首次运行时自动复制生成 `config.json`，Linux/路由器端由 `deploy/linux/install.sh` 自动复制；发布时不要把真实的 `timeecho.env` 或 `config.json` 入库，见 README。
 
 | 改的字段 | 生效方式 |
 |---|---|
+| `raw_source_dir`（`raw_dir`） | 最初为空；与 `ALBUM_DIR`（`album_dir`）对应，记录 RAW 源目录，`api_transcode_start` / `api_backup_scan` 成功后由 `_remember_raw_source()` 原子写入本次所选源目录，保持上一次操作的目录；经 `/api/tools/capabilities` 的 `rawSource` 下发给压缩页 `#cmpSource` 与备份校验页 `#bkSource` 作为默认值，备份校验/修复工具在前端未传或结果缺失时回退读取，也可手工修改 |
 | `wall.zoom_levels` / `wall.default_zoom` / `thumb.target_row_height` | `/data/ui.json` 每次请求都重读，**刷新页面即生效**，不用重跑生成器或重启服务 |
 | `thumb.dpr` / `quality` / `min_edge` 等 | 下次 `gen_album.py` 检测指纹变化，只重建缩略图，不动 EXIF |
 | `scan.image_max_pixels` | 下次生成生效；默认 3 亿，放宽 Pillow 默认限制；设 0 关闭检查 |
 | `server.port` / `host` | 重启 `serve.py` |
-| `source_dir` | 下次生成生效；`serve_state.json` 记录上次真实源目录且优先级更高，需生成器重写或用 `--source` 才会跟着换 |
-| `output.data_dir` / `cache_dir` / `thumb_dir` / `recyclebin_dir` | 数据落点：持久化在 `.albumdata`、派生在 `.cache`（含 `thumbnail/`）、回收站在 `.albumdata/recyclebin`。路径首段是源目录名，换 `--source` 时自动跟着走 |
+| `ALBUM_DIR`（`timeecho.env`，`album_dir`） | 相册目录唯一真相；改完重启服务即生效（也可通过 `initalbum.py`、`gen_album.py --source` 或 `serve.py --source` 同步写入） |
+| `output.data_dir` / `cache_dir` / `thumb_dir` / `recyclebin_dir` | 数据落点：持久化在 `.albumdata`、派生在 `.cache`（含 `thumbnail/`）、回收站在 `.albumdata/recyclebin`。相对路径基于 `album_dir`，改 `timeecho.env` 的 `ALBUM_DIR` 时自动跟着走 |
 
 依赖只有两个 Python 包：**Pillow 13+**（AVIF）和 **Rich**（进度条），脚本启动逐个检测、缺失自动 `pip install`。HTTP 服务、二进制解析、EXIF 读取全用标准库。ffmpeg/ffprobe 由用户放在 `bin/`，不自动下载。
 
@@ -381,7 +418,7 @@ python gen_album.py --force                # 全量重建
 python initalbum.py                        # 初始化相册目录 + 写配置 + 设置管理密码（推荐入口）
 python gen_album.py --set-pwd              # 旧版兼容入口，不建议再用
 python gen_album.py --purge-recycle        # 确认并彻底删除回收站记录里的文件
-python serve.py [--host 0.0.0.0] [--port 50002] [--source DIR] [--write-state]
+python serve.py [--host 0.0.0.0] [--port 50002] [--source DIR] [--write-env]
 ```
 
 **自动启动**：`gen_album.py` 生成完成后按 `server.auto_start` / `port` 拉起 `serve.py`，先停掉本相册上次启动的旧进程以加载新代码。`--no-serve` 可关闭，日志写到 `serve.log`。端口被别的程序占用时不会误杀，只提示查看日志。

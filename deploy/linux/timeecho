@@ -65,7 +65,7 @@ start_service() {
 
     procd_open_instance timeecho
     procd_set_param command "$PYTHON" "$APP_DIR/serve.py"
-    # 每次启动重新绑定路径：serve.py 会把真实路径写进 $APP_DIR/serve_state.json。
+    # 每次启动同步相册目录到 $APP_DIR/config.json 的 source_dir（唯一真相）。
     procd_append_param command --source "$ALBUM_DIR"
     # port 可省略：不填时由 serve.py 读取 APP_DIR/config.json 的 server.port。
     [ -n "$PORT" ] && procd_append_param command --port "$PORT"

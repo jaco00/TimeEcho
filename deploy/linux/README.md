@@ -101,7 +101,7 @@ sh deploy/linux/install.sh /mnt/sda1/05.photo
 PORT=50003 PYTHON=/usr/bin/python3 sh deploy/linux/install.sh /mnt/sda1/05.photo
 ```
 
-`install.sh` 会依次完成：识别系统与服务管理器 → 拷贝共享程序到 `/opt/timeecho` → 写 `timeecho.env` → 安装对应服务并开启自启 → 写 `serve_state.json` → 启动并打印状态。
+`install.sh` 会依次完成：识别系统与服务管理器 → 拷贝共享程序到 `/opt/timeecho` → 写 `timeecho.env` → 安装对应服务并开启自启 → 同步 `timeecho.env` 的 `ALBUM_DIR` → 启动并打印状态。
 
 > 脚本不会覆盖目标目录里已有的 `serve.py` / `config.json`，但会同步刷新 `site/`；请确认相册目录已包含 `.albumdata/` 与 `.cache/thumbnail/`。
 >
@@ -132,7 +132,9 @@ uci commit timeecho
 /etc/init.d/timeecho restart
 ```
 
-`port` 留空时由程序目录里 `config.json` 的 `server.port` 决定（默认 50002）。每次启动都会带 `--source "$album_dir"`，`serve.py` 会把真实路径写进 `/opt/timeecho/serve_state.json`，不用手改那个文件。
+`port` 留空时由程序目录里 `config.json` 的 `server.port` 决定（默认 50002）。每次启动都会带 `--source "$album_dir"`，`serve.py` 会把真实路径同步进 `/opt/timeecho/timeecho.env` 的 `ALBUM_DIR`，不用手改那个文件。
+
+> 这里的 `album_dir` 即 **TimeEcho 读取并展示的相册目录**（对应 `timeecho.env` 的 `ALBUM_DIR`，唯一真相）；原始文件目录称为 `raw_dir`（对应 `config.json` 的 `raw_source_dir`），仅用于压缩与备份校验，详见 `ARCHITECTURE.md` §0。
 
 ## 五、服务管理
 
@@ -165,11 +167,11 @@ http://设备IP:50002/
 
 ```sh
 cd /opt/timeecho
-python3 serve.py --source /mnt/sda1/05.photo --write-state   # 只写配置，不启动
+python3 serve.py --source /mnt/sda1/05.photo --write-env     # 只写运行配置，不启动
 python3 serve.py                                             # 正式启动（可选 --port）
 ```
 
-或直接用统一启动器：`/opt/timeecho/run.sh`。`--source` 传相册根目录，会自动推导 `.thumb` 和 `.albumdata`；`site/` 始终取 `serve.py` 同级的 `site/`。`--write-state` 只落盘路径后退出，方便先确认。建议用 `python3`，部分系统上 `python` 不一定是 Python 3。
+或直接用统一启动器：`/opt/timeecho/run.sh`。`--source` 传相册根目录，会自动推导 `.cache/thumbnail` 和 `.albumdata`；`site/` 始终取 `serve.py` 同级的 `site/`。`--write-env` 只把 `ALBUM_DIR` 写入 `timeecho.env` 后退出，方便先确认。建议用 `python3`，部分系统上 `python` 不一定是 Python 3。
 
 ## 七、看日志 / 排查
 

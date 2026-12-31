@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 class IndexLockBusy(OSError):
-    """另一个进程（导入工具或管理操作）正持有索引锁。"""
+    """另一个进程（生成工具或管理操作）正持有索引锁。"""
 
 
 class IndexLock:

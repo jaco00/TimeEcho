@@ -1,6 +1,6 @@
 # 本机配置与运行状态（含绝对路径 / 密码哈希，不入库）
 config.json
-serve_state.json
+timeecho.env
 admin.json
 *.log
 logs/

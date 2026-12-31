@@ -11,7 +11,9 @@
      复用 tools.json 命令模板，保留原有相对子目录结构；
   2. 复用 gen_album.process_file 生成 WebP 缩略图并解析 EXIF/GPS/拍摄时间/视频时长；
   3. 调 upload_tag.py 对新图片 rel 做增量 SigLIP2 分类（追加 done.jsonl / lists）；
-  4. 持跨进程索引锁，用 IndexStore 追加记录并 commit。
+  4. 持跨进程索引锁，识别同名动态图（图片 stem == 视频去掉 .venc.mp4/.mp4 等后缀），
+     把视频挂到图片记录（LIVE 标志 + liveVideo/liveDuration），视频不单独成格，
+     再用 IndexStore 追加记录并 commit。
 
 全部成功后自动清理 staging 批次；中途失败保留暂存供重试，绝不误删原图。
 """
@@ -138,6 +140,44 @@ def _pool_index(pool: list, value: str) -> int:
         return 0
     pool.append(value)
     return len(pool) - 1
+
+
+def plan_live_pairs(store, good: list[dict], pair_suffixes: tuple[str, ...]):
+    """识别动态图配对，返回 (配对视频的 id(p) 集合, 新增图片映射, 已有图片映射)。
+
+    映射值为 {id(p) 或已有图片 id: (video_rel, duration)}；后缀剥离规则与
+    gen_album.video_stem 一致（.venc.mp4 / .h265.mp4 / .mp4 等）。
+    """
+    import gen_album as ga
+
+    paths = store.strings.get("paths") or []
+    existing_image_by_stem: dict[str, int] = {}
+    for r in ix.records_from_buf(store.buf):
+        if r["flags"] & 1:  # 视频不参与图片 stem 匹配
+            continue
+        i = int(r["id"])
+        if i < len(paths) and paths[i]:
+            existing_image_by_stem[os.path.splitext(paths[i].lower())[0]] = i
+    new_image_by_stem = {
+        os.path.splitext(p["rel"].lower())[0]: p
+        for p in good if p.get("kind") != "video"
+    }
+    live_video_ids: set[int] = set()
+    new_image_live: dict[int, tuple[str, float]] = {}
+    existing_image_live: dict[int, tuple[str, float]] = {}
+    for vp in good:
+        if vp.get("kind") != "video":
+            continue
+        stem = ga.video_stem(vp["rel"], pair_suffixes).lower()
+        target = new_image_by_stem.get(stem)
+        dur = float(vp["meta"].get("duration") or 0)
+        if target is not None:
+            new_image_live[id(target)] = (vp["rel"], dur)
+            live_video_ids.add(id(vp))
+        elif stem in existing_image_by_stem:
+            existing_image_live[existing_image_by_stem[stem]] = (vp["rel"], dur)
+            live_video_ids.add(id(vp))
+    return live_video_ids, new_image_live, existing_image_live
 
 
 def main() -> int:
@@ -468,6 +508,18 @@ def main() -> int:
             "ffmpeg_exe": str(project / video_cfg.get("ffmpeg_path", "bin/ffmpeg.exe")),
             "ffprobe_exe": ffprobe,
         }
+        # 本批次内部的动态图 stem：同名视频可复用图片封面，不必抽帧。
+        # （与库中已有图片配对的情况在阶段 4 持锁时统一处理。）
+        pair_suffixes = tuple(scan_cfg.get("video_pair_suffixes") or [".mp4", ".mov"])
+        batch_image_stems = {
+            os.path.splitext(p["rel"].lower())[0]
+            for p in produced if p.get("kind") != "video"
+        }
+        params["live_stems"] = {
+            ga.video_stem(p["rel"], pair_suffixes).lower() for p in produced
+            if p.get("kind") == "video"
+            and ga.video_stem(p["rel"], pair_suffixes).lower() in batch_image_stems
+        }
         # process_file 开头有一处读全局 params 的兜底，这里显式设上以尊重配置。
         ga.params = params
 
@@ -525,6 +577,7 @@ def main() -> int:
 
         # ---------------- 4/4 写入索引（跨进程锁，一次性追加提交）
         emit(4, 0, len(good))
+        live_groups = 0
         with ix_lock.IndexLock(data):
             store = ix.IndexStore(cache, data).load()
             strings = store.strings
@@ -534,9 +587,39 @@ def main() -> int:
                 strings["albums"] = albums_pool
             if "cameras" not in strings:
                 strings["cameras"] = cameras_pool
+
+            # 动态图配对（与 gen_album.py 一致）：视频去掉 .venc.mp4/.h265.mp4/.mp4
+            # 等配对后缀后的 stem 若与图片相同，则挂到该图片记录，视频不单独成格。
+            # 图片可以是本批新增，也可以是库中已有（先传图后传同名视频）。
+            live_video_ids, new_image_live, existing_image_live = plan_live_pairs(
+                store, good, pair_suffixes)
+            live_groups = len(live_video_ids)
+
+            # 已有图片被本批视频配对：补 LIVE 标志位与 strings 的 liveVideos/durations
+            if existing_image_live:
+                recs = ix.records_from_buf(store.buf)
+                for r in recs:
+                    if int(r["id"]) in existing_image_live:
+                        r["flags"] = int(r.get("flags") or 0) | 16
+                store.buf = b"".join(ix.pack_record(r) for r in recs)
+                strings.setdefault("liveVideos", [])
+                strings.setdefault("durations", [])
+                for i, (vrel, dur) in existing_image_live.items():
+                    store._ensure_len(i)
+                    strings["liveVideos"][i] = vrel
+                    strings["durations"][i] = dur
+
             used_ids: set[int] = set()
             records: list[dict] = []
             for idx, p in enumerate(good, 1):
+                if id(p) in live_video_ids:
+                    # 动态图视频已挂到图片上：不单独入库，清掉本批生成的无用封面缩略图
+                    t = p.get("meta", {}).get("thumb")
+                    if t:
+                        tp = _safe_child(cache, t)
+                        if tp is not None and tp.is_file():
+                            tp.unlink(missing_ok=True)
+                    continue
                 rid = store.alloc_id(used_ids)
                 used_ids.add(rid)
                 m = p["meta"]
@@ -557,6 +640,9 @@ def main() -> int:
                     flags |= 1
                 if gps:
                     flags |= 2
+                live_video, live_duration = new_image_live.get(id(p), ("", 0.0))
+                if live_video:
+                    flags |= 16
                 camera = str(m.get("camera") or "").strip()
                 rec = {
                     "id": rid,
@@ -573,8 +659,8 @@ def main() -> int:
                     "name": Path(rel).name,
                     "rel": rel,
                     "thumb": m.get("thumb") or (rel + ".thumb.webp"),
-                    "duration": float(m.get("duration") or 0),
-                    "liveVideo": "",
+                    "duration": live_duration if live_video else float(m.get("duration") or 0),
+                    "liveVideo": live_video,
                     "exif": m.get("exif_detail"),
                 }
                 records.append(rec)
@@ -584,6 +670,8 @@ def main() -> int:
             store.commit()
             added = len(records)
 
+        if live_groups:
+            state["notes"].append(f"动态图配对 {live_groups} 组")
         emit(4, len(good), len(good), added=added, state="done", finished=time.time())
         _cleanup(staging, manifest_path, t_status, t_jsonl, v_status, v_jsonl, tag_rels_file)
         return 0

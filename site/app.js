@@ -12,7 +12,21 @@
   const CAP_H = 28;          // 图下信息条高度；跟随「显示图片信息」开关，各缩放档均显示
   let HEAD_H = 38;           // .group-head 高度：相册详情页隐藏分组标题时置 0
   const GROUP_GAP = 26;      // .group 的 margin-bottom
-  const TOPBAR_H = 58;       // 顶栏高度，年份条/分组头都贴在它下面
+  let TOPBAR_H = 58;         // 顶栏高度，年份条/分组头都贴在它下面；窄屏两行顶栏时同步实测值
+  function syncTopbarHeight() {
+    const tb = document.querySelector('.topbar');
+    if (tb) TOPBAR_H = tb.getBoundingClientRect().height || TOPBAR_H;
+  }
+  const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const COARSE_POINTER = window.matchMedia('(pointer: coarse)');
+  let activeHoverVideo = null;
+  function stopHoverVideo() {
+    if (!activeHoverVideo) return;
+    const v = activeHoverVideo;
+    activeHoverVideo = null;
+    try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {}
+    v.remove();
+  }
 
   // 预计算的 g.y 是相对 stage 顶部的；普通视图 stage 紧跟顶栏，标签页上方还有一整块标签面板。
   // 返回这段额外高度，让年份条和虚拟滚动在标签页也对得上；普通视图返回 0，行为不变。
@@ -25,7 +39,7 @@
     view: 'timeline',
     items: [],          // 按 layout.bin 顺序（时间倒序）存，数组下标 ≠ id
     byId: null,         // Map<id, item>：按真实 id 取记录，凡用 id 索引都走这里
-    noIndex: false,     // layout.bin 缺失/为空：初始化后还没跑过导入工具
+    noIndex: false,     // layout.bin 缺失/为空：初始化后还没跑过生成工具
     strings: null,
     videos: [],         // 视频墙：生成器产出的真视频列表（排除动态图），按时间倒序
     groups: [],         // 当前视图分组 [{label,count,items}]
@@ -34,6 +48,9 @@
     current: [],        // 当前可见 rows 的扁平列表（灯箱导航用）
     mapZoom: 6,
     mapData: null,
+    lbFromMap: null,    // 地图圆圈进入灯箱时记下整格 ids，供灯箱「查看该区域全部照片」入口使用
+    mapCellIds: null,   // 非空时照片墙只显示这组 id（从地图区域进入）
+    mapCellTitle: '',
     favSet: new Set(),
     favSnapshot: null,  // 收藏夹当前页的快照：进入时定格，取消收藏不立即移出列表
     regions: null,      // 地区卡片缓存（按当前语言生成）
@@ -227,7 +244,7 @@
           state.covers = (cov && typeof cov.albums === 'object' && cov.albums) || {};
         }
       } catch (_) { state.covers = {}; }
-      // 初始化后还没跑导入工具时，layout/strings/albums 可能都不存在。
+      // 初始化后还没跑生成工具时，layout/strings/albums 可能都不存在。
       // 这是正常的首次使用状态，交给 setup 面板引导，不要卡在「加载失败」。
       let buf = new ArrayBuffer(0);
       if (binRes.ok) buf = await binRes.arrayBuffer();
@@ -338,10 +355,10 @@
       } catch (_) {}
       await loadPrivate();
       syncAlbumStats();
-      loadToolCapabilities();  // 导入工具能力检测与相册元数据并行，失败只置灰工具入口
+      await loadToolCapabilities();  // 先拿工具能力，便于恢复正在运行的任务进度环
       $('#loading').classList.add('hidden');
       syncAdminUI();
-      restoreUploadHud();
+      restoreHud();
       const hashAlbum = albumFromHash();
       const hashDir = dirFromHash();
       if (hashAlbum) {
@@ -429,7 +446,10 @@
       $('#emptyTrashBtn').disabled = !n;
     }
     if (!showMore) closeAlbumMore();
-    selBar.classList.toggle('hidden', !state.admin || !n);
+    const selOn = !(!state.admin || !n);
+    selBar.classList.toggle('hidden', !selOn);
+    document.body.classList.toggle('sel-on', selOn);
+    if (selOn) document.body.style.setProperty('--sel-bar-h', selBar.getBoundingClientRect().height + 'px');
   }
 
   // 三点菜单「全选」：相册内选当前相册、目录内选当前目录直属照片，再点一次取消。
@@ -479,7 +499,10 @@
   function syncAdminButton() {
     const btn = $('#adminBtn');
     document.body.classList.toggle('admin-mode', state.admin);
-    btn.textContent = (state.admin ? '🔓 ' : '🔒 ') + t("Admin");
+    const use = btn.querySelector('use');
+    const label = btn.querySelector('.admin-label');
+    if (use) use.setAttribute('href', state.admin ? '#i-lock-open' : '#i-lock');
+    if (label) label.textContent = t("Admin");
     btn.title = state.admin ? t("Exit Admin Mode") : t("Admin Mode - password required");
     btn.setAttribute('aria-pressed', state.admin ? 'true' : 'false');
     // 管理专属入口（隐藏照片、回收站、工具分组及两个工具）：未登录完全隐藏，登录后显示
@@ -512,6 +535,7 @@
     if (!state.admin) {
       clearSelection();
       selBar.classList.add('hidden');
+      document.body.classList.remove('sel-on');
       if (['trash', 'private', 'import', 'compress'].includes(state.view)) switchView('timeline');
       else syncAlbumStats();
     } else {
@@ -619,6 +643,7 @@
     else if (state.view === 'favorites') state.favSnapshot = null;
     if (view === 'regions') { state.regionFilter = null; state.regions = null; }
     if (view === 'private') { state.query = ''; $('#search').value = ''; }
+    if (state.mapCellIds) state.mapCellIds = null;
     state.view = view;
     syncAlbumStats();
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
@@ -1391,6 +1416,15 @@
     // 回收站视图用独立数据源（虚拟 item，按 rel），不再从 layout 按 id 过滤——
     // 被删照片重建后已从 layout 消失，只能由服务端扫描 recyclebin 提供。
     if (state.view === 'trash') return state.trashItems || [];
+    // 从地图圆圈进入的「该区域全部照片」：按聚合格 id 集合过滤，复用完整虚拟照片墙。
+    if (state.mapCellIds) {
+      const list = state.items.filter((it) => state.mapCellIds.has(it.id) && !isHiddenRel(it.src));
+      const q = state.query.trim().toLowerCase();
+      if (!q) return list;
+      return list.filter((it) =>
+        [it.name, it.src, it.searchPlace || it.place, it.camera, it.album].some((s) => s.toLowerCase().includes(q))
+      );
+    }
     // 隐藏照片入口：只列 private.txt 里的 rel；必须管理模式。
     if (state.view === 'private') {
       if (!state.admin) return [];
@@ -1563,6 +1597,7 @@
     space.className = 'wall-space';
     space.style.height = state.wall.totalH + 'px';
     const frag = document.createDocumentFragment();
+    const unit = state.view === 'videos' ? t("items") : t("photos");
     state.wall.groups.forEach((g, gi) => {
       const sec = document.createElement('section');
       sec.className = 'group';
@@ -1574,12 +1609,17 @@
       const box = document.createElement('button');
       box.type = 'button';
       box.className = 'grp-sel';
-      box.textContent = '✓';
-      box.addEventListener('click', (e) => { e.stopPropagation(); toggleGroup(gi); });
+      box.dataset.gi = gi;
+      box.setAttribute('aria-label', t('Select all photos in this group'));
+      box.innerHTML = '<svg aria-hidden="true"><use href="#i-check"/></svg>';
       const text = document.createElement('div');
       text.className = 'grp-text';
-      const unit = state.view === 'videos' ? t("items") : t("photos");
-      text.innerHTML = `<h2>${escapeHtml(g.label)}</h2><span>${g.count} ${unit}</span>`;
+      const h2 = document.createElement('h2');
+      h2.textContent = g.label;
+      const count = document.createElement('span');
+      count.textContent = g.count + ' ' + unit;
+      text.appendChild(h2);
+      text.appendChild(count);
       head.appendChild(box);
       head.appendChild(text);
       const rowsEl = document.createElement('div');
@@ -1587,6 +1627,11 @@
       sec.appendChild(head);
       sec.appendChild(rowsEl);
       frag.appendChild(sec);
+    });
+    // 事件委托：避免为数千个分组全选圆圈逐个绑定监听器
+    space.addEventListener('click', (e) => {
+      const box = e.target.closest('.grp-sel');
+      if (box) { e.stopPropagation(); toggleGroup(Number(box.dataset.gi)); }
     });
     space.appendChild(frag);
     stage.replaceChildren(space);
@@ -1839,7 +1884,8 @@
       const box = document.createElement('button');
       box.type = 'button';
       box.className = 'sel-box';
-      box.textContent = '✓';   // 对勾始终在，颜色由 CSS 按 悬停/选中 状态切换
+      box.setAttribute('aria-label', t('Select photo'));
+      box.innerHTML = '<svg aria-hidden="true"><use href="#i-check"/></svg>';   // 对勾始终在，颜色由 CSS 按 悬停/选中 状态切换
       box.addEventListener('click', (e) => {
         e.stopPropagation();
         toggleSelect(tile.it.id, e.shiftKey);
@@ -1857,7 +1903,7 @@
     if (tile.it.isVideo) {
       const b = document.createElement('div');
       b.className = 'vbadge';
-      b.innerHTML = '<span class="ico">▶</span>' + fmtDuration(tile.it.duration);
+      b.innerHTML = '<span class="ico"><svg aria-hidden="true"><use href="#i-play"/></svg></span>' + fmtDuration(tile.it.duration);
       el.appendChild(b);
     } else if (tile.it.isLive) {
       const b = document.createElement('div');
@@ -1887,16 +1933,18 @@
       el.appendChild(fav);
     }
     // 悬停预览：真视频播原视频；动态图播配套 mp4。已压缩视频直接用，不转码。
+    // 同时最多 1 个悬停视频实例；触屏与 prefers-reduced-motion 下不自动播放。
     const motionSrc = tile.it.isVideo ? photoURL(tile.it.id) :
                       (tile.it.isLive ? videoURL(tile.it.liveVideo) : '');
-    if (motionSrc) {
+    if (motionSrc && !REDUCED_MOTION.matches && !COARSE_POINTER.matches) {
       let hoverVideo = null;
       let armed = false;
+      let armTimer = null;
       el.addEventListener('mouseenter', () => {
         armed = true;
-        // 短暂延迟，避免快速滑过时给浏览器制造大量视频请求
-        setTimeout(() => {
-          if (!armed || hoverVideo) return;
+        armTimer = setTimeout(() => {
+          if (!armed || hoverVideo || REDUCED_MOTION.matches || COARSE_POINTER.matches) return;
+          stopHoverVideo();
           hoverVideo = document.createElement('video');
           hoverVideo.className = 'hover-video';
           hoverVideo.src = motionSrc;
@@ -1904,18 +1952,17 @@
           hoverVideo.loop = true;
           hoverVideo.playsInline = true;
           hoverVideo.preload = 'auto';
-          hoverVideo.addEventListener('error', () => { hoverVideo?.remove(); hoverVideo = null; });
+          hoverVideo.addEventListener('error', () => { if (hoverVideo === activeHoverVideo) stopHoverVideo(); });
+          activeHoverVideo = hoverVideo;
           el.insertBefore(hoverVideo, img.nextSibling);
           try { hoverVideo.play().catch(() => {}); } catch (_) {}
-        }, 120);
+        }, 250);
       });
       el.addEventListener('mouseleave', () => {
         armed = false;
-        if (hoverVideo) {
-          try { hoverVideo.pause(); hoverVideo.removeAttribute('src'); hoverVideo.load(); } catch (_) {}
-          hoverVideo.remove();
-          hoverVideo = null;
-        }
+        clearTimeout(armTimer);
+        if (hoverVideo === activeHoverVideo) stopHoverVideo();
+        hoverVideo = null;
       });
     }
     // 点图片始终进预览；只有点圆圈（sel-box 内 stopPropagation）才切换选择
@@ -1928,7 +1975,7 @@
   // ---------- 渲染 ----------
   function wallWidth() {
     const cs = getComputedStyle(stage);
-    return Math.max(320, stage.clientWidth
+    return Math.max(160, stage.clientWidth
       - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0));
   }
 
@@ -1938,7 +1985,7 @@
     if (!on) state.rail = null;
   }
 
-  // ---------- 相册导入工具 ----------
+  // ---------- 相册生成工具 ----------
   function fmtSpeed(v) {
     const n = Number(v) || 0;
     return n > 0 ? n.toFixed(1) + " " + t("photos/s") : '—';
@@ -1950,6 +1997,15 @@
     if (n < 60) return Math.round(n) + " " + t("sec");
     if (n < 3600) return Math.floor(n / 60) + " " + t("min") + " " + Math.round(n % 60) + " " + t("sec");
     return Math.floor(n / 3600) + " " + t("hour") + " " + Math.floor((n % 3600) / 60) + " " + t("min");
+  }
+
+  function fmtStamp(sec) {
+    const d = new Date(Number(sec) * 1000);
+    if (!Number.isFinite(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    const date = `${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    const clock = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    return d.getFullYear() === new Date().getFullYear() ? `${date} ${clock}` : `${d.getFullYear()}-${date} ${clock}`;
   }
 
   function setImportPoll(ms) {
@@ -1984,7 +2040,7 @@
     let html = '';
     if (cap) {
       if (!cap.enabled) {
-        html = t("Server OS is {0}; the Album Import Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
+        html = t("Server OS is {0}; the Album Generator Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
       } else if (!cap.transcodeEnabled) {
         html = t("Batch Compress & Transcode Tool is unavailable on this server.");
       } else if (cap.adminEnabled && !state.admin) {
@@ -2006,7 +2062,7 @@
       return;
     }
     if (!cap.enabled) {
-      html = t("Server OS is {0}; the Album Import Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
+      html = t("Server OS is {0}; the Album Generator Tool is available on Windows only.", `<b>${escapeHtml(cap.os)}</b>`);
     } else if (!cap.adminEnabled) {
       html = t("First run <code>python initalbum.py</code> in a Windows terminal to configure the album folder and set the admin password.")
            + t("Without a password this page is viewable directly; once set, login is required.");
@@ -2353,7 +2409,7 @@
       tab.classList.toggle('disabled', !d.enabled);
       tab.title = d.enabled
         ? t("Run gen_album.py locally for incremental import")
-        : t("Server is not Windows ({0}); import tool unavailable", d.os);
+        : t("Server is not Windows ({0}); album generator unavailable", d.os);
       if (!$('#impSource').value) $('#impSource').value = d.source || '';
       if (!$('#impWorkers').value) $('#impWorkers').value = d.workers || 8;
       renderImportNotice();
@@ -2362,7 +2418,7 @@
     } catch (_) {
       const tab = $('#importTab');
       tab.classList.add('disabled');
-      tab.title = t("Cannot get server capabilities, import tool unavailable");
+      tab.title = t("Cannot get server capabilities, album generator unavailable");
     }
   }
 
@@ -2370,10 +2426,14 @@
   const UPLOAD_STAGES = ['Transcode', 'Thumbnails', 'Generate tags', 'Write index'];
   const UPLOAD_EXT_RE = /\.(jpe?g|jpe|jfif|png|heic|heif|hif|webp|avif|bmp|tiff?|jxl|jp2|j2k|jpx|jpc|jpm|jpt|dng|cr2|cr3|nef|arw|orf|rw2|raf|mp4|mov|m4v|webm|wmv|avi|mkv)$/i;
   const UPLOAD_VIDEO_RE = /\.(mp4|mov|m4v|webm|wmv|avi|mkv)$/i;
-  let uploadPoll = null;
   let uploadStarted = 0;
-  let uploadHideTimer = null;
-  let uploadReloadedJob = 0;   // 同一个上传任务只触发一次 reloadIndex，防止 load→restoreUploadHud 递归
+  let uploadReloadedJob = 0;   // 同一个上传任务只触发一次 reloadIndex，防止 load→restoreHud 递归
+  // 通用双环进度的运行状态：同一时刻只展示一个任务（上传 / 导入 / 批量压缩），
+  // 离开工具页面也继续轮询，页面回前台补一次。
+  const hudRuntime = { task: null, started: 0, poll: null, hideTimer: null,
+                       reloadJob: 0, model: null, dismissed: false };
+  // 备份校验与恢复：面板内进度 + 通用双环 HUD 共用同一份服务端状态
+  const bkRuntime = { started: 0, status: null, result: null, busy: false, poll: null };
 
   function uploadTargetRel() {
     if (state.view === 'albums' && currentAlbum()?.name) {
@@ -2390,84 +2450,167 @@
     $('#uploadModal').classList.remove('hidden');
   }
 
-  function renderUploadHud(st, uploadingCount = 0, uploadingTotal = 0, extra = {}) {
-    const hud = $('#uploadHud');
-    hud.classList.remove('hidden', 'done', 'error');
+  // ---------- 通用双环进度（上传 / 相册生成 / 批量压缩共用） ----------
+  // 内环 = 按文件进度（30/100 这类 done/total）；
+  // 外环 = 当前卡住的单个点（大文件转码百分比 / 导入中某个慢步骤的百分比），没有就不显示。
+  function renderTaskHud(m) {
+    if (!m) return;
+    hudRuntime.model = m;
+    const el = $('#taskHud');
+    // 用户点 × 关闭后，后台轮询继续更新数据但不强行弹回；右下角小圆环可随时重开。
+    el.classList.toggle('hidden', !!hudRuntime.dismissed);
+    el.classList.remove('done', 'error');
+    el.dataset.task = m.task || '';
+    const running = ['starting', 'running', 'uploading'].includes(m.state);
+    const isDone = m.state === 'done';
+    const isBad = m.state === 'error' || m.state === 'cancelled';
+    if (isDone) el.classList.add('done');
+    else if (isBad) el.classList.add('error');
+    const total = Math.max(0, Number(m.total) || 0);
+    const done = Math.max(0, Number(m.done) || 0);
+    const numText = total ? `${done.toLocaleString()}/${total.toLocaleString()}`
+      : (isDone ? '100%' : (m.pct != null ? Math.round(m.pct) + '%' : '0/0'));
+    const arc = $('#taskHudArc');
+    const indeterminate = !total && running && m.pct == null;
+    arc.classList.toggle('indeterminate', indeterminate);
+    const pct = isDone ? 1 : (m.pct != null ? Math.min(1, Math.max(0, Number(m.pct) / 100))
+      : (total ? Math.min(1, done / total) : 0));
+    arc.setAttribute('stroke-dashoffset', (238.76 * (1 - pct)).toFixed(1));
+    const numEl = $('#taskHudNum');
+    numEl.textContent = numText;
+    numEl.classList.toggle('compact', numText.length > 9);
+    $('#taskHudStage').textContent = m.stageText || t('Preparing');
+
+    // 外环（绿色）：有慢点进度才出现；pct=null 表示不确定百分比，旋转提示。
+    const slow = running && m.slow && (m.slow.name || m.slow.pct != null) ? m.slow : null;
+    $('#taskHudLiveTrack').classList.toggle('hidden', !slow);
+    const liveArc = $('#taskHudLiveArc');
+    liveArc.classList.toggle('hidden', !slow);
+    $('#taskHudLive').classList.toggle('hidden', !slow);
+    const spin = $('#taskHudLiveSpin');
+    if (spin) spin.classList.add('hidden');
+    let slowPct = null;
+    if (slow) {
+      slowPct = slow.pct == null ? null : Math.min(100, Math.max(0, Number(slow.pct) || 0));
+      liveArc.classList.toggle('indeterminate', slowPct == null);
+      if (slowPct != null) liveArc.setAttribute('stroke-dashoffset', (279.60 * (1 - slowPct / 100)).toFixed(1));
+      // 百分比已知时以「弧长表示进度 + 光点持续旋转」双提示，避免长步骤看起来像卡死。
+      if (spin && slowPct != null) spin.classList.remove('hidden');
+      $('#taskHudLiveName').textContent = slow.name || '';
+      $('#taskHudLivePct').textContent = slowPct == null ? '…' : Math.round(slowPct) + '%';
+      $('#taskHudLiveFill').style.width = (slowPct == null ? 35 : slowPct).toFixed(1) + '%';
+    }
+    // 紧凑胶囊优先显示慢步骤百分比（预处理 / 大文件转码），其次才是速度。
+    const pillBits = [m.stepNum || '',
+      slowPct != null ? Math.round(slowPct) + '%'
+        : (m.speed && !isDone ? fmtSpeed(m.speed) : '')].filter(Boolean);
+    $('#taskHudCount').textContent = pillBits.join(' · ') || numText;
+    const slowDetail = slow && slow.done != null && slow.total
+      ? `${Number(slow.done).toLocaleString()}/${Number(slow.total).toLocaleString()}` : '';
+    $('#taskHudSteps').innerHTML =
+      `<div class="th-row active"><span class="th-mark">●</span><span>${escapeHtml(t('Current step'))}</span>`
+        + `<em>${escapeHtml(m.stageText || t('Preparing'))}</em></div>`
+      + `<div class="th-row"><span class="th-mark">○</span><span>${escapeHtml(t('File progress'))}</span>`
+        + `<em>${escapeHtml(numText)}</em></div>`
+      + (slowDetail
+        ? `<div class="th-row"><span class="th-mark">◌</span><span>${escapeHtml(t('Slow step'))}</span>`
+          + `<em>${escapeHtml(slowDetail)}</em></div>` : '');
+    let foot = '';
+    if (isDone) foot = m.message || t('Import completed');
+    else if (isBad) foot = m.error || m.message || t('Stopped');
+    else foot = [m.message || '', m.speed ? fmtSpeed(m.speed) : '', m.eta ? '~' + fmtEta(m.eta) : '']
+      .filter(Boolean).join(' · ');
+    $('#taskHudFoot').textContent = foot;
+    el.title = [m.stageText || '', numText, foot].filter(Boolean).join(' · ');
+    const expanded = !$('#taskHudDetail').classList.contains('hidden');
+    $('#taskHudActions').classList.toggle('hidden', !(running && m.stoppable && expanded));
+
+    // 同步右下角「重开入口」的小双环，关闭期间也能一眼看到进度是否还在走
+    const chip = $('#taskHudReopen');
+    if (chip) {
+      chip.classList.toggle('done', isDone);
+      chip.classList.toggle('error', isBad);
+      const rArc = $('#taskHudReopenArc');
+      rArc.classList.toggle('indeterminate', indeterminate);
+      rArc.setAttribute('stroke-dashoffset', (100.53 * (1 - (isDone ? 1 : pct))).toFixed(1));
+      const rTrack = $('#taskHudReopenLiveTrack');
+      const rLive = $('#taskHudReopenLiveArc');
+      const rSpin = $('#taskHudReopenSpin');
+      rTrack.classList.toggle('hidden', !slow);
+      rLive.classList.toggle('hidden', !slow);
+      rSpin.classList.toggle('hidden', !(slow && slowPct != null));
+      if (slow && slowPct != null) {
+        rLive.setAttribute('stroke-dashoffset', (131.95 * (1 - slowPct / 100)).toFixed(1));
+      }
+      chip.title = [t('Show task progress'), m.stageText || '', numText,
+        slowPct != null ? Math.round(slowPct) + '%' : '', foot].filter(Boolean).join(' · ');
+    }
+  }
+
+  function showTaskHud(m) {
+    clearTimeout(hudRuntime.hideTimer);
+    renderTaskHud(m);
+  }
+  function stopHudPoll() {
+    if (hudRuntime.poll) { clearInterval(hudRuntime.poll); hudRuntime.poll = null; }
+  }
+
+  const IMPORT_PHASE_STEP = { start: 1, scan: 2, preprocess: 3, process: 4, write: 5, done: 5 };
+  function importPhaseText(phase, stage, cls) {
+    if (cls) {
+      const map = { '扫描缩略图': 'Scan thumbnails', '加载模型': 'Load model',
+                    '分类中': 'Processing photos', '写入清单': 'Write index', '完成': 'Completed' };
+      return t(map[stage] || 'Processing photos');
+    }
+    const map = { start: 'Preparing', scan: 'Scanning files', preprocess: 'Preprocess',
+                  process: 'Processing photos', write: 'Writing index', done: 'Completed' };
+    if (phase && map[phase]) return t(map[phase]);
+    const s = String(stage || '');
+    if (s.includes('扫描')) return t('Scanning files');
+    if (s.includes('预处理')) return t('Preprocess');
+    if (s.includes('索引')) return t('Writing index');
+    return t('Processing photos');
+  }
+  function slowStepName(name) {
+    return t(name === '扫描文件' ? 'Scanning files'
+      : name === '预处理' ? 'Preprocess'
+      : name === '写入索引' ? 'Writing index'
+      : (name || 'Preprocess'));
+  }
+  function feedImportHud(st, cls) {
+    const raw = st.slow;
+    const slow = (raw && typeof raw === 'object') ? {
+      name: slowStepName(raw.name),
+      pct: raw.pct == null ? null : Number(raw.pct),
+      done: raw.done, total: raw.total,
+    } : null;
+    const running = !!st.running || st.state === 'starting' || st.state === 'running';
+    const total = Number(st.total) || 0;
+    const done = Number(st.done) || 0;
+    showTaskHud({
+      task: cls ? 'classify' : 'import', state: st.state,
+      done: st.state === 'done' ? (total || done) : done, total,
+      stageText: importPhaseText(st.phase, st.stage, cls),
+      stepNum: cls ? '' : `${IMPORT_PHASE_STEP[st.phase] || 1}/5`,
+      slow, speed: st.speed, eta: st.eta, message: st.message || '',
+      error: st.state === 'error' ? (st.message || t('Failed')) : '',
+      stoppable: running,
+    });
+  }
+
+  function feedUploadHud(st, uploadingCount = 0, uploadingTotal = 0, extra = {}) {
     const stage = Math.min(4, Math.max(0, Number(st.stage) || 0));
     const total = Math.max(0, Number(st.total) || 0);
     const done = Math.max(0, Number(st.done) || 0);
     const bytesMode = !!extra.bytes && uploadingTotal > 0;
     const transferring = !stage && st.state === 'uploading' && uploadingTotal > 0;
-    let pct = total ? done / total : 0;
-    if (transferring) pct = uploadingCount / uploadingTotal;
-    const num = stage ? `${stage}/4` : '0/4';
-    const name = stage && UPLOAD_STAGES[stage - 1] ? t(UPLOAD_STAGES[stage - 1]) : t('Uploading');
-    // 绿色外圈与百分比只表示「当前正在转码的视频文件」：图片没有单文件百分比，
-    // 混合批次中图片阶段不显示，视频开始转码时才出现。
     const cur = st.current || {};
-    const liveVideo = stage === 1 && st.state !== 'done' && st.state !== 'error'
-      && st.state !== 'cancelled' && cur.pct != null && Number.isFinite(Number(cur.pct));
-    const livePct = liveVideo ? Math.min(1, Math.max(0, Number(cur.pct) / 100)) : 0;
-    let countText = bytesMode
-      ? `${fmtSize(uploadingCount)}/${fmtSize(uploadingTotal)}`
-      : `${uploadingCount}/${uploadingTotal} 张`;
-    if (total || (!bytesMode && !transferring)) countText = `${done}/${total} 张`;
-    if (st.state === 'done') {
-      hud.classList.add('done');
-      pct = 1;
-      countText = `${st.added ?? total}/${total} 张`;
-    } else if (st.state === 'error' || st.state === 'cancelled') {
-      hud.classList.add('error');
-    }
-    if (liveVideo) countText += ` · ${Math.round(livePct * 100)}%`;
-    $('#uploadHudArc').setAttribute('stroke-dashoffset',
-      (238.76 * (1 - Math.min(1, Math.max(0, pct)))).toFixed(1));
-    const liveArc = $('#uploadHudLiveArc');
-    if (liveArc) {
-      liveArc.classList.toggle('hidden', !liveVideo);
-      if (liveVideo) liveArc.setAttribute('stroke-dashoffset',
-        (279.60 * (1 - livePct)).toFixed(1));
-    }
-    const liveBox = $('#uploadHudLive');
-    if (liveBox) {
-      liveBox.classList.toggle('hidden', !liveVideo);
-      if (liveVideo) {
-        const label = [cur.vno && cur.vtotal ? `第 ${cur.vno}/${cur.vtotal} 个` : '',
-          cur.name || ''].filter(Boolean).join(' · ');
-        $('#uploadHudLiveName').textContent = label;
-        const pctBits = [Math.round(livePct * 100) + '%'];
-        if (cur.speed) pctBits.push(Number(cur.speed).toFixed(1) + 'x');
-        $('#uploadHudLivePct').textContent = pctBits.join(' · ');
-        $('#uploadHudLiveFill').style.width = (livePct * 100).toFixed(1) + '%';
-      }
-    }
-    $('#uploadHudStageNum').textContent = num;
-    $('#uploadHudStageName').textContent = name;
-    $('#uploadHudCount').textContent = countText;
-    const bar = $('#uploadHudBar');
-    if (bar) {
-      bar.classList.toggle('hidden', !transferring);
-      $('#uploadHudBarFill').style.width =
-        (Math.min(1, Math.max(0, pct)) * 100).toFixed(1) + '%';
-    }
-    const totalN = total || uploadingTotal;
-    for (let i = 0; i <= 4; i++) {
-      const row = $(`#uploadHudDetail .uh-row[data-st="${i}"]`);
-      if (!row) continue;
-      const mark = row.querySelector('.uh-mark');
-      const label = row.querySelector('em');
-      row.classList.toggle('active', stage === i && st.state !== 'done');
-      row.classList.toggle('finished', st.state === 'done' || stage > i);
-      mark.textContent = (st.state === 'done' || stage > i) ? '✓' : (stage === i ? '●' : '○');
-      if (i === 0) {
-        label.textContent = bytesMode
-          ? `${fmtSize(uploadingCount)}/${fmtSize(uploadingTotal)}`
-          : `${uploadingCount}/${uploadingTotal}`;
-      } else {
-        label.textContent = i === stage ? `${done}/${totalN}` :
-          (st.state === 'done' || i < stage) ? `${totalN}/${totalN}` : '—';
-      }
-    }
+    const liveVideo = stage === 1 && !['done', 'error', 'cancelled'].includes(st.state)
+      && cur.pct != null && Number.isFinite(Number(cur.pct));
+    const slow = liveVideo ? {
+      name: [cur.vno && cur.vtotal ? `#${cur.vno}/${cur.vtotal}` : '', cur.name || ''].filter(Boolean).join(' · '),
+      pct: Number(cur.pct),
+    } : null;
     let foot = '';
     if (st.state === 'done') {
       const bits = [t('Added {0} photos', st.added || 0)];
@@ -2477,72 +2620,130 @@
     } else if (st.state === 'error' || st.state === 'cancelled') {
       foot = st.error || t('Upload stopped; temporary files kept for retry');
     } else if (transferring) {
-      const bits = [];
-      if (extra.name) bits.push(extra.name);
-      if (extra.speed) {
-        const mb = extra.speed / 1024 / 1024;
-        bits.push((mb >= 1 ? mb.toFixed(1) + ' MB/s' : Math.round(extra.speed / 1024) + ' KB/s'));
+      const bits = [extra.name || '', extra.speed
+        ? (extra.speed / 1024 / 1024 >= 1
+          ? (extra.speed / 1024 / 1024).toFixed(1) + ' MB/s'
+          : Math.round(extra.speed / 1024) + ' KB/s') : ''].filter(Boolean);
+      foot = bits.join(' · ') || t('Uploading {0} of {1}', uploadingCount, uploadingTotal);
+    } else foot = t('Processing on Windows server');
+    const displayDone = (transferring || bytesMode) ? uploadingCount
+      : (st.state === 'done' ? (st.added ?? total) : done);
+    const displayTotal = (transferring || bytesMode) ? uploadingTotal : total;
+    showTaskHud({
+      task: 'upload', state: st.state, done: displayDone, total: displayTotal,
+      stageText: stage && UPLOAD_STAGES[stage - 1] ? t(UPLOAD_STAGES[stage - 1]) : t('Uploading'),
+      stepNum: stage ? `${stage}/4` : '', slow, speed: extra.speed || 0,
+      eta: 0, message: foot, error: st.error || '', stoppable: false,
+    });
+  }
+
+  function feedTranscodeHud(st) {
+    const running = !!st.running || st.state === 'starting' || st.state === 'running';
+    const cur = st.current || {};
+    const slow = running && (cur.pct != null || cur.dur) ? {
+      name: cur.name || '', pct: cur.pct == null ? null : Number(cur.pct),
+    } : null;
+    const phaseText = st.phase === 'image' ? t('Photos')
+      : st.phase === 'video' ? t('Videos') : t('Transcode');
+    showTaskHud({
+      task: 'transcode', state: st.state, done: st.done || 0, total: st.total || 0,
+      stageText: phaseText, stepNum: '', slow, speed: st.speed || 0,
+      eta: st.eta || 0, message: st.message || '',
+      error: st.state === 'error' ? (st.message || t('Failed')) : '',
+      stoppable: running,
+    });
+  }
+
+  function feedBackupHud(st) {
+    const running = ['starting', 'running', 'uploading'].includes(st.state);
+    const phaseText = st.phase === 'index' ? t('Indexing sources')
+      : st.phase === 'manifest' ? t('Reading manifest')
+      : st.phase === 'move' ? t('Moving sources')
+      : st.phase === 'export' ? t('Exporting backup')
+      : t('Verifying');
+    // 内环 = 文件进度 done/total，外环 = 当前文件名旋转提示（与上传/压缩共用双环）
+    const slow = running ? { name: st.current?.name || '', pct: null } : null;
+    showTaskHud({
+      task: 'backup', state: st.state, done: st.done || 0, total: st.total || 0,
+      pct: st.pct, stageText: phaseText, stepNum: '', slow, speed: 0, eta: 0,
+      message: st.message || '', error: st.error || '',
+      stoppable: running && !!st.stoppable,
+    });
+    if (!$('#backupPanel').classList.contains('hidden')) renderBackupStatus(st);
+  }
+
+  async function pollTaskHud() {
+    if (document.hidden) return;
+    const task = hudRuntime.task;
+    const url = task === 'upload' ? '/api/admin/upload-status'
+      : task === 'transcode' ? '/api/tools/transcode-status'
+      : task === 'classify' ? '/api/tools/classify-status'
+      : task === 'backup' ? '/api/tools/backup-status'
+      : '/api/tools/status';
+    try {
+      const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+      if (r.status === 401) { stopHudPoll(); return; }
+      if (!r.ok) return;
+      const d = await r.json();
+      const st = d.status || {};
+      // 新校验刚启动时，状态文件可能仍是上一轮的 100% 终态；只丢弃明显更早的旧任务。
+      // 服务端 started 在线程内生成，会略晚于 API 返回的 started，不能按绝对差丢弃。
+      if (task === 'backup' && hudRuntime.started
+          && (!st.started || Number(st.started) < hudRuntime.started - 2)) {
+        if (Date.now() - (hudRuntime.startWait || 0) < 8000) return;
+        stopHudPoll(); return;
       }
-      foot = bits.length ? bits.join(' · ')
-        : t('Uploading {0} of {1}', uploadingCount, uploadingTotal);
-    } else {
-      const bits = [t('Processing on Windows server')];
-      if (st.encoder) bits.push(String(st.encoder).toUpperCase());
-      if (liveVideo) {
-        if (cur.name) bits.push(cur.name);
-        bits.push(Math.round(livePct * 100) + '%'
-          + (cur.speed ? ' · ' + Number(cur.speed).toFixed(1) + 'x' : ''));
-        if (cur.eta != null && Number.isFinite(Number(cur.eta))) {
-          bits.push('~' + Math.max(0, Math.round(Number(cur.eta))) + 's');
+      const stTerminal = st.state && !['running', 'starting', 'uploading', 'idle'].includes(st.state);
+      if (hudRuntime.started && st.started && stTerminal
+          && Number(st.started) < hudRuntime.started - 10) {
+        // 刚提交任务时状态文件可能仍是上一次的终态：给几秒宽限期等新任务落盘
+        if (Date.now() - (hudRuntime.startWait || 0) < 4000) return;
+        stopHudPoll(); return;
+      }
+      if (task === 'upload') feedUploadHud(st);
+      else if (task === 'transcode') feedTranscodeHud(st);
+      else if (task === 'backup') feedBackupHud(st);
+      else feedImportHud(st, task === 'classify');
+      const running = !!st.running || (task === 'upload'
+        && ['running', 'starting', 'uploading'].includes(st.state));
+      // 后台任务刚提交时状态文件可能还是上一轮的 idle/done，必须等 started 对上再判定结束
+      const staleStatus = hudRuntime.started && (!st.started
+        || (task === 'backup'
+          ? Number(st.started) < hudRuntime.started - 10
+          : Math.abs(Number(st.started) - hudRuntime.started) > 10));
+      if (!running && st.state && !['running', 'starting', 'uploading', 'idle'].includes(st.state)
+          && !staleStatus) {
+        stopHudPoll();
+        try { localStorage.setItem('pa_upload_job', String(st.started || uploadStarted)); } catch (_) {}
+        clearTimeout(hudRuntime.hideTimer);
+        hudRuntime.hideTimer = setTimeout(() => $('#taskHud').classList.add('hidden'), 6000);
+        const started = Number(st.started) || 0;
+        if (st.state === 'done' && started && started !== hudRuntime.reloadJob) {
+          hudRuntime.reloadJob = started;
+          if (task === 'import') importTool.albumStale = true;
+          if (task === 'backup') await loadBackupResult();
+          else await Promise.all([reloadIndex(), refreshDiskAlbums()]);
         }
       }
-      foot = bits.join(' · ');
+    } catch (_) { /* 状态轮询失败不影响相册 */ }
+  }
+
+  function startHudPoll(task, started = 0) {
+    const sid = Number(started) || 0;
+    // 新任务开始才恢复显示；切后台回前台沿用同一个 (task, started)，不覆盖用户的 × 关闭
+    if (task !== hudRuntime.task || sid !== hudRuntime.started) {
+      hudRuntime.dismissed = false;
+      $('#taskHudReopen').classList.add('hidden');
     }
-    $('#uploadHudFoot').textContent = foot;
-    $('#uploadHud').title = foot;
-  }
-
-  function stopUploadPoll() {
-    if (uploadPoll) { clearInterval(uploadPoll); uploadPoll = null; }
-  }
-
-  async function pollUploadStatus(allowReload = true) {
-    let reloadDone = false;
-    const tick = async () => {
-      if (document.hidden) return true;
-      try {
-        const res = await fetch('/api/admin/upload-status', {cache: 'no-store', credentials: 'same-origin'});
-        if (res.status === 401) { stopUploadPoll(); return false; }
-        if (!res.ok) return true;
-        const data = await res.json();
-        const st = data.status || {};
-        if (uploadStarted && Math.abs((Number(st.started) || 0) - uploadStarted) > 1) {
-          stopUploadPoll();
-          return false;
-        }
-        renderUploadHud(st);
-        if (!data.running && st.state && st.state !== 'running' && st.state !== 'starting') {
-          stopUploadPoll();
-          try { localStorage.setItem('pa_upload_job', String(st.started || uploadStarted)); } catch (_) {}
-          clearTimeout(uploadHideTimer);
-          uploadHideTimer = setTimeout(() => $('#uploadHud').classList.add('hidden'), 4500);
-          const started = Number(st.started) || 0;
-          if (st.state === 'done' && allowReload && !reloadDone
-              && started && started !== uploadReloadedJob) {
-            reloadDone = true;
-            uploadReloadedJob = started;
-            await Promise.all([reloadIndex(), refreshDiskAlbums()]);
-          }
-          return false;
-        }
-      } catch (_) {}
-      return true;
-    };
-    const active = await tick();
-    if (!active || uploadPoll) return;
-    uploadPoll = setInterval(async () => {
-      if (!(await tick())) stopUploadPoll();
-    }, 1200);
+    hudRuntime.task = task;
+    hudRuntime.started = sid;
+    hudRuntime.startWait = Date.now();
+    stopHudPoll();
+    if (document.hidden) return;
+    hudRuntime.poll = setInterval(pollTaskHud, 700);
+    pollTaskHud();
+    // 秒级完成的小任务也能尽快拿到终态
+    setTimeout(() => { if (hudRuntime.task === task && hudRuntime.started === sid) pollTaskHud(); }, 350);
   }
 
   async function handleUploadSelection(fileList, folderMode) {
@@ -2561,8 +2762,8 @@
       if (rel && !rel.split('/').some((s) => s === '..' || s === '.')) rows.push({file: f, rel});
     }
     if (!rows.length) return;
-    clearTimeout(uploadHideTimer);
-    $('#uploadHudDetail').classList.add('hidden');
+    clearTimeout(hudRuntime.hideTimer);
+    $('#taskHudDetail').classList.add('hidden');
     const totalBytes = rows.reduce((s, r) => s + (r.file.size || 0), 0);
     let doneBytes = 0;
     let speed = 0;
@@ -2575,7 +2776,7 @@
       speed = speed ? speed * 0.7 + inst * 0.3 : inst;
       lastBytes = doneBytes + loaded;
       lastT = now;
-      renderUploadHud({stage: 0, state: 'uploading', total: 0, done: 0},
+      feedUploadHud({stage: 0, state: 'uploading', total: 0, done: 0},
         doneBytes + loaded, totalBytes, {bytes: true, name, speed});
     };
     drawTransfer(0, rows[0].file.name);
@@ -2608,9 +2809,9 @@
       drawTransfer(0, rows[Math.min(okCount, rows.length - 1)].file.name);
     }
     if (!okCount) {
-      renderUploadHud({stage: 0, state: 'error', total: 0, done: 0,
+      feedUploadHud({stage: 0, state: 'error', total: 0, done: 0,
         error: t('Upload failed; please retry')});
-      $('#uploadHudDetail').classList.add('hidden');
+      $('#taskHudDetail').classList.add('hidden');
       return;
     }
     try {
@@ -2625,33 +2826,85 @@
       if (!res.ok || !d.ok) throw new Error(d.error || 'start failed');
       uploadStarted = Number(d.started) || 0;
       try { localStorage.setItem('pa_upload_job', String(uploadStarted)); } catch (_) {}
-      renderUploadHud({stage: 1, state: 'running', total: d.total || okCount, done: 0});
-      stopUploadPoll();
-      pollUploadStatus();
+      feedUploadHud({stage: 1, state: 'running', total: d.total || okCount, done: 0});
+      startHudPoll('upload', uploadStarted);
     } catch (err) {
-      renderUploadHud({stage: 0, state: 'error', total: 0, done: 0, error: err.message});
+      feedUploadHud({stage: 0, state: 'error', total: 0, done: 0, error: err.message});
     }
   }
 
-  function restoreUploadHud() {
-    if (!state.uploadEnabled || !state.admin) return;
-    const job = Number(localStorage.getItem('pa_upload_job') || 0);
-    if (!job) return;
-    uploadStarted = job;
-    stopUploadPoll();
-    // 页面恢复只回显上次任务最终结果，绝不因历史 done 状态再次重载索引
-    pollUploadStatus(false);
+  // 页面重开时恢复上次任务的回显（导入/分类/压缩/上传通用），绝不因历史 done 再次重载索引。
+  async function restoreHud() {
+    if (state.adminEnabled && !state.admin) return;
+    if (!state.uploadEnabled && !importTool.cap?.enabled) return;
+    let job = Number(localStorage.getItem('pa_upload_job') || 0);
+    let task = 'upload';
+    const clsJob = myLastClsJob(), transJob = myLastJob();
+    const now = Date.now() / 1000;
+    // 优先认领仍在运行的最近一个任务；否则回显上次结果。
+    const tryStatus = async (kind, url) => {
+      try {
+        const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+        if (!r.ok) return null;
+        const d = await r.json();
+        return (d.status && d.status.started) ? d.status : null;
+      } catch (_) { return null; }
+    };
+    const candidates = [];
+    if (importTool.cap?.enabled && !classifyTask()) {
+      const st = await tryStatus('import', '/api/tools/status');
+      if (st) candidates.push({ task: 'import', st });
+    }
+    if (clsJob?.started) {
+      const st = await tryStatus('classify', '/api/tools/classify-status');
+      if (st) candidates.push({ task: 'classify', st });
+    }
+    if (transJob?.started) {
+      const st = await tryStatus('transcode', '/api/tools/transcode-status');
+      if (st) candidates.push({ task: 'transcode', st });
+    }
+    if (job) {
+      const st = await tryStatus('upload', '/api/admin/upload-status');
+      if (st) candidates.push({ task: 'upload', st });
+    }
+    const bkSt = await tryStatus('backup', '/api/tools/backup-status');
+    if (bkSt) candidates.push({ task: 'backup', st: bkSt });
+    const fresh = candidates.filter((c) => c.st.running || ['running', 'starting'].includes(c.st.state));
+    if (fresh.length) {
+      fresh.sort((a, b) => Number(b.st.started || 0) - Number(a.st.started || 0));
+      const pick = fresh[0];
+      startHudPoll(pick.task, Number(pick.st.started) || 0);
+      return;
+    }
+    // 没有在跑的任务：只回显本浏览器最近一次的结果，不发常驻轮询。
+    const recent = candidates.filter((c) => {
+      const s = Number(c.st.started || 0);
+      if (!s || now - s > 3600) return false;
+      if (c.task === 'classify') return isMyClsJob(c.st);
+      if (c.task === 'transcode') return isMyLastJob(c.st);
+      return true;
+    }).sort((a, b) => Number(b.st.started || 0) - Number(a.st.started || 0));
+    if (!recent.length) return;
+    const pick = recent[0];
+    if (pick.task === 'upload') {
+      uploadStarted = job;
+      feedUploadHud(pick.st);
+    } else if (pick.task === 'import') feedImportHud(pick.st, false);
+    else if (pick.task === 'classify') feedImportHud(pick.st, true);
+    else if (pick.task === 'backup') feedBackupHud(pick.st);
+    else feedTranscodeHud(pick.st);
+    hudRuntime.hideTimer = setTimeout(() => $('#taskHud').classList.add('hidden'), 6000);
   }
 
   function openImport() {
     stage.classList.add('hidden');
     $('#selBar').classList.add('hidden');
+    document.body.classList.remove('sel-on');
     $('#zoomTools').classList.add('hidden');
-    capTools.classList.remove('hidden');
-    capTools.classList.add('disabled');
+    capTools.classList.add('hidden');
     capToggle.disabled = true;
     importPanel.classList.remove('hidden');
-    counter.textContent = t("Album Import Tool");
+    counter.textContent = t("Album Generator Tool");
     $('#impActionMsg').hidden = true;
     applyImportTask(false);
     renderImportNotice();
@@ -2667,10 +2920,15 @@
   function openCompress() {
     stage.classList.add('hidden');
     $('#selBar').classList.add('hidden');
+    document.body.classList.remove('sel-on');
     $('#zoomTools').classList.add('hidden');
-    capTools.classList.remove('hidden');
-    capTools.classList.add('disabled');
+    capTools.classList.add('hidden');
     capToggle.disabled = true;
+    // 从备份二级面板切到别的工具再回来时，先复位到压缩主面板，避免两个标题叠在一起
+    stopBkPoll();
+    compressPanel.classList.remove('backup-open');
+    $('#backupPanel').classList.add('hidden');
+    $('#compressMain').classList.remove('hidden');
     compressPanel.classList.remove('hidden');
     counter.textContent = t("Batch Compress & Transcode Tool");
     // 输出目录默认服务端相册目录；用户手动改过就保留，不每次进入都覆盖。
@@ -2698,13 +2956,322 @@
   }
 
   function closeCompress() {
+    stopBkPoll();
+    compressPanel.classList.remove('backup-open');
+    $('#backupPanel').classList.add('hidden');
+    $('#compressMain').classList.remove('hidden');
     compressPanel.classList.add('hidden');
     $('#dirModal').classList.add('hidden');
     setTransPoll(0);
   }
 
+  // ---------- 备份校验与恢复（批量压缩工具页内二级面板） ----------
+  async function bkApi(path, body) {
+    const opt = { credentials: 'same-origin', cache: 'no-store' };
+    if (body !== undefined) {
+      opt.method = 'POST';
+      opt.headers = { 'Content-Type': 'application/json' };
+      opt.body = JSON.stringify(body);
+    }
+    const r = await fetch(path, opt);
+    let d = {};
+    try { d = await r.json(); } catch (_) {}
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+
+  function bkSetMsg(text, bad = false) {
+    const el = $('#bkMsg');
+    el.textContent = text || '';
+    el.hidden = !text;
+    el.classList.toggle('bk-bad', !!bad);
+  }
+  function bkExportMsg(text, bad = false) {
+    const el = $('#bkExportMsg');
+    el.textContent = text || '';
+    el.hidden = !text;
+    el.classList.toggle('bk-bad', !!bad);
+  }
+  function bkBadge(text, cls) {
+    const el = $('#bkBadge');
+    el.textContent = text;
+    el.className = 'imp-badge ' + (cls || 'idle');
+  }
+  function bkStageText(st) {
+    if (st.phase === 'index') return t('Indexing sources');
+    if (st.phase === 'manifest') return t('Reading manifest');
+    if (st.phase === 'move') return t('Moving sources');
+    if (st.phase === 'export') return t('Exporting backup');
+    if (st.state === 'running' || st.state === 'starting') return t('Verifying');
+    if (st.state === 'done') return t('Verification completed');
+    return t('Idle');
+  }
+
+  function renderBackupStatus(st) {
+    st = st || { state: 'idle' };
+    // 旧任务终态不能覆盖新一轮校验的进度（服务端线程 started 略晚于 API 返回值，属正常）
+    if (bkRuntime.started && Number(st.started)
+        && Number(st.started) < bkRuntime.started - 2) return;
+    bkRuntime.status = st;
+    const running = ['starting', 'running', 'uploading'].includes(st.state);
+    const counts = st.counts || {};
+    const done = Number(st.done) || 0, total = Number(st.total) || 0;
+    $('#bkStage').textContent = bkStageText(st);
+    $('#bkDone').textContent = total ? `${done.toLocaleString()} / ${total.toLocaleString()}`
+      : (st.state === 'done' ? '100%'
+        : (running && st.pct != null ? Math.round(st.pct) + '%' : '0 / 0'));
+    $('#bkExact').textContent = (counts.EXACT || 0).toLocaleString();
+    $('#bkMatched').textContent = (counts.MATCHED || 0).toLocaleString();
+    $('#bkErrStat').textContent = ((counts.MISSING || 0) + (counts.AMBIGUOUS || 0)
+      + (counts.CONFLICT || 0) + (counts.INVALID || 0)).toLocaleString();
+    const pct = st.state === 'done' ? 100
+      : (st.pct != null ? Math.min(100, Math.max(0, Number(st.pct)))
+        : (total ? Math.min(100, done / total * 100) : 0));
+    $('#bkBar').style.width = pct.toFixed(1) + '%';
+    $('#bkDetail').textContent = st.message || (st.state === 'idle' ? t('Waiting for verification...') : '');
+    $('#bkCurrent').textContent = st.current?.name || '';
+    const t0 = Number(st.started) || 0;
+    const t1 = Number(st.finished) || (running ? Date.now() / 1000 : 0);
+    const elapsedText = t0 && t1 ? fmtEta(Math.max(0, t1 - t0)) : '';
+    $('#bkElapsed').textContent = elapsedText || '—';
+    $('#bkScan').disabled = running;
+    $('#bkCancel').disabled = !running;
+    // 完成徽标附带完成时刻（日期 + 时间），方便判断是否需要再校验一次
+    const finishText = fmtStamp(st.finished);
+    const badgeText = running ? t('Running')
+      : (st.state === 'done' ? (finishText ? `${t('Done')} · ${finishText}` : t('Done'))
+        : (st.state === 'error' ? t('Failed') : t('Ready')));
+    bkBadge(badgeText,
+      running ? 'busy' : (st.state === 'done' ? 'done' : (st.state === 'error' ? 'fail' : 'idle')));
+    if (st.error) bkSetMsg(st.error, true);
+  }
+
+  function renderBackupRows(res) {
+    const moves = res.moves || [], errors = res.errors || [];
+    $('#bkMoveCount').textContent = (res.move_total ?? moves.length).toLocaleString();
+    $('#bkErrCount').textContent = (res.error_total ?? errors.length).toLocaleString();
+    const moveHost = $('#bkMoveRows');
+    if (!moves.length) {
+      moveHost.innerHTML = `<div class="imp-empty">${escapeHtml(t('No files need moving'))}</div>`;
+    } else {
+      moveHost.innerHTML = moves.map((m, i) =>
+        `<div class="bk-row${m.conflict ? ' err' : ''}">` +
+        `<span class="bk-check"><input type="checkbox" class="bk-move-chk" data-i="${i}" ${(m.conflict || m.moved) ? 'disabled' : 'checked'}></span>` +
+        `<span title="${escapeHtml(m.source_rel)}">${escapeHtml(m.source_rel)}</span>` +
+        `<span title="${escapeHtml(m.target_rel)}">${escapeHtml(m.target_rel)}</span>` +
+        `<span title="${escapeHtml(m.basis)}">${m.moved ? `<b class="bk-yes">${escapeHtml(t('Moved'))}</b> · ` : ''}${escapeHtml(m.basis)}</span>` +
+        `<span class="${m.target_exists ? 'bk-no' : 'bk-yes'}">${m.target_exists ? t('Yes') : t('No')}</span>` +
+        `<span class="${m.conflict ? 'bk-no' : ''}">${m.conflict ? t('Yes') : t('No')}</span>` +
+        `</div>`).join('') +
+        (res.move_total > moves.length
+          ? `<div class="bk-row"><span></span><span class="bk-hint" style="grid-column:2/-1">${escapeHtml(t('Showing first {0} of {1}', moves.length, res.move_total))}</span></div>`
+          : '');
+    }
+    const errHost = $('#bkErrRows');
+    if (!errors.length) {
+      errHost.innerHTML = `<div class="imp-empty">${escapeHtml(t('No errors'))}</div>`;
+    } else {
+      errHost.innerHTML = errors.map((e) =>
+        `<div class="bk-row err">` +
+        `<span title="${escapeHtml(e.album_rel)}">${escapeHtml(e.album_rel)}</span>` +
+        `<span class="bk-st">${escapeHtml(e.status)}</span>` +
+        `<span title="${escapeHtml(e.detail)}">${escapeHtml(e.detail)}</span>` +
+        `</div>`).join('') +
+        (res.error_total > errors.length
+          ? `<div class="bk-row"><span class="bk-hint" style="grid-column:1/-1">${escapeHtml(t('Showing first {0} of {1}', errors.length, res.error_total))}</span></div>`
+          : '');
+    }
+    updateBkMoveButton();
+    $('#bkExport').disabled = !res.stats || !res.stats.album_files;
+    const zip = res.backup_zip;
+    const dl = $('#bkDownload');
+    if (zip) {
+      dl.classList.remove('hidden');
+      dl.href = '/api/tools/backup-download?name=' + encodeURIComponent(zip);
+    } else dl.classList.add('hidden');
+  }
+
+  function updateBkMoveButton() {
+    const enabled = document.querySelectorAll('.bk-move-chk:not(:disabled)');
+    const checked = document.querySelectorAll('.bk-move-chk:not(:disabled):checked').length;
+    $('#bkMoveConfirm').disabled = !checked || bkRuntime.busy;
+    $('#bkSelectAll').checked = enabled.length > 0 && checked === enabled.length;
+  }
+
+  function clearBackupLists(msg) {
+    const empty = `<div class="imp-empty">${escapeHtml(msg || t('Waiting for verification...'))}</div>`;
+    $('#bkMoveRows').innerHTML = empty;
+    $('#bkErrRows').innerHTML = empty;
+    $('#bkMoveCount').textContent = '0';
+    $('#bkErrCount').textContent = '0';
+    $('#bkExact').textContent = '0';
+    $('#bkMatched').textContent = '0';
+    $('#bkErrStat').textContent = '0';
+    $('#bkBar').style.width = '0%';
+    $('#bkMoveConfirm').disabled = true;
+    $('#bkExport').disabled = true;
+    $('#bkDownload').classList.add('hidden');
+    $('#bkMoveMsg').textContent = '';
+    $('#bkExportMsg').textContent = '';
+    bkRuntime.result = null;
+  }
+
+  async function loadBackupResult() {
+    try {
+      const res = await bkApi('/api/tools/backup-result');
+      // 新一轮校验已启动：忽略磁盘上上一轮的结果，避免旧列表回灌
+      if (bkRuntime.started && Number(res.started) && Number(res.started) < bkRuntime.started - 2) return;
+      bkRuntime.result = res;
+      renderBackupRows(res);
+    } catch (_) { /* 忽略瞬时轮询失败 */ }
+  }
+
+  function stopBkPoll() {
+    if (bkRuntime.poll) { clearInterval(bkRuntime.poll); bkRuntime.poll = null; }
+  }
+
+  // 面板独立轮询：即使右下角 HUD 轮询被中断，面板也一定收敛到服务端终态
+  async function pollBackupPanel() {
+    if ($('#backupPanel').classList.contains('hidden')) { stopBkPoll(); return; }
+    try {
+      const d = await bkApi('/api/tools/backup-status');
+      const st = d.status || {};
+      if (bkRuntime.started && Number(st.started)
+          && Number(st.started) < bkRuntime.started - 2) return;
+      renderBackupStatus(st);
+      const running = ['starting', 'running', 'uploading'].includes(st.state);
+      if (!running) {
+        stopBkPoll();
+        await loadBackupResult();
+      }
+    } catch (_) { /* 保持轮询，下一次重试 */ }
+  }
+
+  function startBkPoll() {
+    stopBkPoll();
+    pollBackupPanel();
+    bkRuntime.poll = setInterval(pollBackupPanel, 700);
+  }
+
+  function openBackupPanel() {
+    openCompress();
+    compressPanel.classList.add('backup-open');
+    $('#compressMain').classList.add('hidden');
+    $('#backupPanel').classList.remove('hidden');
+    counter.textContent = t('Backup Verification & Restore');
+    if (!$('#bkAlbum').value.trim()) $('#bkAlbum').value = $('#cmpTarget').value.trim();
+    // 始终以服务端最新状态为准，不复用可能过期的内存 running 快照
+    (async () => {
+      try {
+        const d = await bkApi('/api/tools/backup-status');
+        const st = d.status || {};
+        if (bkRuntime.started && Number(st.started)
+            && Number(st.started) < bkRuntime.started - 2) return;
+        const running = ['starting', 'running', 'uploading'].includes(st.state);
+        if (running) {
+          clearBackupLists(t('Verifying'));
+          renderBackupStatus(st);
+          startBkPoll();
+        } else {
+          stopBkPoll();
+          loadBackupResult();
+          renderBackupStatus(st);
+        }
+      } catch (_) { /* 保留当前显示 */ }
+    })();
+  }
+
+  function closeBackupPanel() {
+    stopBkPoll();
+    compressPanel.classList.remove('backup-open');
+    $('#backupPanel').classList.add('hidden');
+    $('#compressMain').classList.remove('hidden');
+    counter.textContent = t('Batch Compress & Transcode Tool');
+  }
+
+  async function startBackupScan() {
+    const source = $('#bkSource').value.trim();
+    if (!source) { bkSetMsg(t('Please select the RAW source folder'), true); return; }
+    // 先占住时间戳，防止轮询/重开面板时把磁盘上的上一轮结果重新填回列表
+    bkRuntime.started = Date.now() / 1000;
+    clearBackupLists(t('Verifying'));
+    bkSetMsg('');
+    bkExportMsg('');
+    $('#bkScan').disabled = true;
+    try {
+      const d = await bkApi('/api/tools/backup-scan',
+        { source, quick: !!$('#bkQuick')?.checked });
+      bkRuntime.started = d.started;
+      rememberRawSourceUi(d.source || source);
+      bkSetMsg(t('Verification started'));
+      startHudPoll('backup', d.started);
+      renderBackupStatus({ state: 'starting', phase: 'index', done: 0, total: 0, pct: 0,
+        started: d.started, message: t('Indexing sources'), stoppable: true });
+      startBkPoll();
+    } catch (e) {
+      bkSetMsg(e.message, true);
+      $('#bkScan').disabled = false;
+    }
+  }
+
+  async function stopBackupScan() {
+    try { await bkApi('/api/tools/backup-cancel', {}); }
+    catch (e) { bkSetMsg(e.message, true); }
+  }
+
+  async function confirmBackupMove() {
+    const res = bkRuntime.result;
+    if (!res || !res.moves) return;
+    const picked = [...document.querySelectorAll('.bk-move-chk:checked')]
+      .map((el) => res.moves[Number(el.dataset.i)])
+      .filter(Boolean);
+    if (!picked.length) return;
+    if (picked.some((m) => m.conflict)) {
+      bkSetMsg(t('Conflicting paths cannot be moved'), true);
+      return;
+    }
+    // 与删除垃圾桶共用同一套确认弹框
+    if (!await askConfirm({
+      title: t('Move {0} source files?', picked.length),
+      message: t('Selected files will be moved into the RAW source folder. An undo log will be saved in .albumdata.'),
+      okText: t('Move files'),
+      icon: '#i-folder', danger: true,
+    })) return;
+    $('#bkMoveMsg').textContent = '';
+    bkRuntime.busy = true;
+    updateBkMoveButton();
+    $('#bkMoveMsg').textContent = t('Checking before move...');
+    try {
+      const out = await bkApi('/api/tools/backup-move', {
+        moves: picked.map((m) => ({ source_rel: m.source_rel, target_rel: m.target_rel })),
+      });
+      $('#bkMoveMsg').textContent = t('Moved {0} files (undo: {1})', out.moved, out.undo || '-');
+      bkSetMsg(t('Moved {0} source files', out.moved));
+      await loadBackupResult();
+      // 移动完成后直接生成最新 photo_list 与文本备份包
+      await exportBackup();
+    } catch (e) {
+      $('#bkMoveMsg').textContent = '';
+      bkSetMsg(e.message, true);
+    } finally {
+      bkRuntime.busy = false;
+      updateBkMoveButton();
+    }
+  }
+
+  async function exportBackup() {
+    bkExportMsg('');
+    try {
+      const out = await bkApi('/api/tools/backup-export', {});
+      bkExportMsg(t('Backup ready: {0}', out.name));
+      await loadBackupResult();
+    } catch (e) {
+      bkExportMsg(e.message, true);
+    }
+  }
+
   // 压缩质量参数：名字与默认值全部来自 tools.json（经 /api/tools/transcode-config）。
-  const transcodeCfg = { modes: new Map(), speedModes: new Map(), imageTools: new Map(), ready: false, cap: null, detectedEncoder: 'cpu' };
+  const transcodeCfg = { modes: new Map(), speedModes: new Map(), imageTools: new Map(), ready: false, cap: null, detectedEncoder: 'cpu', photoList: null };
   const ENCODER_LABELS = {
     auto: t("Auto Detect"), cpu: 'CPU (libx265)', qsv: 'Intel QSV',
     nvenc: 'NVIDIA NVENC', vcn: 'AMD VCN',
@@ -2758,6 +3325,27 @@
     }
   }
 
+  // RAW 源目录最初为空；执行过压缩或备份校验后由服务端写入 config.json，
+  // 与相册目录一样从 /api/tools/capabilities 下发给压缩页与备份校验页，保持上次使用的目录。
+  function applyRawSourceDefault(raw) {
+    const val = (raw || '').trim();
+    if (!val) return;
+    for (const sel of ['#cmpSource', '#bkSource']) {
+      const el = $(sel);
+      if (el && !el.value.trim()) el.value = val;
+    }
+  }
+  function rememberRawSourceUi(raw) {
+    const val = (raw || '').trim();
+    if (!val) return;
+    const prevRaw = transcodeCfg.cap?.rawSource;
+    if (transcodeCfg.cap) transcodeCfg.cap.rawSource = val;
+    for (const sel of ['#cmpSource', '#bkSource']) {
+      const el = $(sel);
+      if (el && (!el.value.trim() || (prevRaw && el.value.trim() === prevRaw))) el.value = val;
+    }
+  }
+
   async function loadTranscodeConfig() {
     try {
       const [cfgRes, capRes] = await Promise.all([
@@ -2766,9 +3354,12 @@
       ]);
       const d = await cfgRes.json();
       try { transcodeCfg.cap = await capRes.json(); } catch (_) {}
+      transcodeCfg.photoList = d.photoList || null;
+      renderPhotoListHint();
       if (transcodeCfg.cap?.source && !$('#cmpTarget').value.trim()) {
         $('#cmpTarget').value = transcodeCfg.cap.source;
       }
+      applyRawSourceDefault(transcodeCfg.cap?.rawSource);
       if (!d.ok) return;
       transcodeCfg.modes = new Map((d.videoModes || []).map(m => [m.id, m.quality]));
       transcodeCfg.speedModes = new Map((d.videoModes || []).map(m => [m.id, m]));
@@ -2941,6 +3532,7 @@
     $('#cmpAvifQ').disabled = false;
     $('#cmpMagickQ').disabled = false;
     $('#cmpShowDetails').disabled = false;
+    $('#cmpSkipExisting').disabled = false;
     const cap = transcodeCfg.cap;
     $('#cmpStart').disabled = !!(cap && cap.adminEnabled && !state.admin);
     $('#cmpStop').disabled = true;
@@ -2951,6 +3543,10 @@
     const s = transTool.status;
     if (!s) return;
     const running = !!s.running;
+    // 运行中始终允许点「停止」：页面刷新、重开面板或从历史认领后台任务时，
+    // 不能因为初始禁用状态而把用户锁在任务外面（#cmpStop 只在点过停止后才禁用）。
+    $('#cmpStop').disabled = !running;
+    $('#cmpStart').disabled = running || !!(transcodeCfg.cap && transcodeCfg.cap.adminEnabled && !state.admin);
     const pct = s.total ? Math.min(100, s.done / s.total * 100) : 0;
     $('#cmpStatDone').textContent = s.done || 0;
     $('#cmpStatTotal').textContent = s.total || 0;
@@ -3018,11 +3614,12 @@
     $('#cmpAvifQ').disabled = running;
     $('#cmpMagickQ').disabled = running;
     $('#cmpShowDetails').disabled = running;
+    $('#cmpSkipExisting').disabled = running;
 
     if (!running && ['done', 'error', 'cancelled'].includes(s.state)) {
       const label = { done: t("Completed"), error: t("Failed"), cancelled: t("Stopped") }[s.state];
       cmpBadge(s.state === 'error' ? 'fail' : s.state, label);
-      $('#cmpStart').disabled = false;
+      $('#cmpStart').disabled = !!(transcodeCfg.cap && transcodeCfg.cap.adminEnabled && !state.admin);
       $('#cmpStop').disabled = true;
     }
     renderTransDetail(transTool.files.length ? transTool.files : transTool.events, transTool.notes);
@@ -3067,9 +3664,20 @@
     m.hidden = !text;
   }
 
+  function renderPhotoListHint() {
+    const el = $('#cmpPhotoListHint');
+    if (!el) return;
+    const pl = transcodeCfg.photoList;
+    el.textContent = pl ? t('Photo list detected: {0} ({1} items) - will compress only the listed files',
+      pl.name, (pl.count || 0).toLocaleString())
+      + (pl.mapped ? ` · ${t('{0} items use album_rel', (pl.mapped || 0).toLocaleString())}` : '') : '';
+    el.hidden = !pl;
+  }
+
   function syncTargetHint(skipHistory) {
     const v = $('#cmpTarget').value.trim();
     $('#cmpTargetHint').textContent = v ? t("Will write to: ") + v : '';
+    renderPhotoListHint();
     if (!skipHistory) scheduleTargetHistory(v);
   }
 
@@ -3132,6 +3740,7 @@
       if (q >= 1 && q <= 100) imageQualities[name] = q;
     }
     const showDetails = !!$('#cmpShowDetails').checked;
+    const skipExisting = !!$('#cmpSkipExisting').checked;
     $('#cmpStart').disabled = true;
     cmpMsg(t("Starting..."));
     try {
@@ -3139,7 +3748,7 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify({ source, destination: target, kind, encoder, workers,
-          imageQualities, showDetails,
+          imageQualities, showDetails, skipExisting,
           videoQuality: Number($('#cmpVideoQ').value) || null,
           videoSpeed: $('#cmpSpeed')?.value || null }),
       });
@@ -3147,7 +3756,10 @@
       if (!d.ok) { cmpMsg(d.error || t("Start failed")); $('#cmpStart').disabled = false; return; }
       // 用服务端回传的绝对路径覆盖输入框，让用户明确看到实际产物位置。
       $('#cmpTarget').value = d.dst || target;
+      transcodeCfg.photoList = d.photoList || null;
       syncTargetHint(true);
+      // 服务端已把本次源目录写入 config.json，同步默认源目录给备份校验页。
+      rememberRawSourceUi(d.source || source);
       // 记住本次任务，关页面/重启后重开能认领这个任务的结果。
       rememberTransJob(d.started, source, d.dst || target);
       cmpMsg(t("Started (PID {0}) -> actual output: {1}", d.pid, d.dst || target));
@@ -3164,6 +3776,7 @@
       if ($('#cmpCmdBox')) $('#cmpCmdBox').classList.add('hidden');
       setTransPoll(800);
       refreshTransStatus();
+      startHudPoll('transcode', d.started || 0);
     } catch (e) {
       cmpMsg(t("Request failed: ") + e);
       $('#cmpStart').disabled = false;
@@ -3269,6 +3882,10 @@
       else {
         $('#impActionMsg').textContent = t("Started (PID {0})", d.pid);
         if (cls) rememberClsJob(d.started, importTool.cap?.source || $('#impSource').value || '');
+        else { try { localStorage.setItem('pa_upload_job', String(d.started || 0)); } catch (_) {} }
+        // 启动全局双环进度：离开工具页面也能持续看到导入进度与预处理进度。
+        hudRuntime.task = cls ? 'classify' : 'import';
+        startHudPoll(hudRuntime.task, d.started || 0);
       }
     } catch (e) {
       $('#impActionMsg').textContent = t("Request failed: ") + e; $('#impActionMsg').hidden = false;
@@ -3291,12 +3908,29 @@
     }
   }
 
+  let searchTimer = null;   // 搜索输入防抖句柄；非搜索触发的 render 会取消待执行渲染
+  // 缩放与图下信息开关只对照片墙有效；其他视图统一隐藏，避免无效控件常驻
+  function setWallTools(on) {
+    $('#zoomTools').classList.toggle('hidden', !on);
+    capTools.classList.toggle('hidden', !on);
+    capTools.classList.toggle('disabled', !on);
+    capToggle.disabled = !on;
+  }
   function render() {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    syncTopbarHeight();
+    setWallTools(false);
     syncSelBar();   // 相册内/退出相册时同步「返回相册」「删除相册」等上下文按钮
     syncViewHash();
     const crumbAlbum = state.view === 'albums' ? currentAlbum() : null;
     document.body.classList.toggle('in-album', !!crumbAlbum);
     $('#albumCrumb').classList.toggle('hidden', !crumbAlbum || !crumbAlbum.name);
+    const inMapCell = !!state.mapCellIds;
+    $('#mapCellHead').classList.toggle('hidden', !inMapCell);
+    if (inMapCell) {
+      $('#mapCellTitle').textContent = state.mapCellTitle || t('Map area');
+      $('#mapCellCount').textContent = t("{0} photos", filtered().length.toLocaleString());
+    }
     // 相册详情页不再重复显示分组标题（相册名 + 数量），数量并入上方固定面包屑
     HEAD_H = crumbAlbum ? 0 : 38;
     if (crumbAlbum) {
@@ -3353,8 +3987,6 @@
       $('#dirPanel').classList.add('hidden');
       $('#dirToTop').classList.add('hidden');
       $('#zoomTools').classList.add('hidden');
-      capTools.classList.remove('hidden');
-      capTools.classList.add('disabled');
       capToggle.disabled = true;
       document.body.classList.remove('cap-on');
       setRailVisible(false);
@@ -3367,17 +3999,10 @@
       setRailVisible(false);
       document.body.classList.remove('cap-on');
       $('#zoomTools').classList.add('hidden');
-      // 顶栏控件保持在位：地图/封面页没有图下文字，只把开关置灰，不再隐藏
-      capTools.classList.remove('hidden');
-      capTools.classList.add('disabled');
       capToggle.disabled = true;
       renderMap();
       return;
     }
-    $('#zoomTools').classList.remove('hidden');
-    capTools.classList.remove('hidden');
-    capTools.classList.remove('disabled');
-    capToggle.disabled = false;
     stage.classList.remove('hidden');
     mapWrap.classList.add('hidden');
 
@@ -3385,7 +4010,9 @@
       $('#tagPanel').classList.remove('hidden');
       const list = filtered();
       $('#tagWallCount').textContent = t("{0} photos", list.length.toLocaleString());
-      counter.textContent = t("{0} photos", list.length.toLocaleString());
+      counter.textContent = state.tagRels
+        ? t("{0} photos", list.length.toLocaleString())
+        : t("{0} tags", (state.tags?.length || 0).toLocaleString());
       const railOn = !!state.tagRels && list.length > 0;
       if (!list.length) {
         // 未选标签时留白即可，提示已经放在标签栏；选中后为空才单独提示。
@@ -3404,6 +4031,7 @@
       buildWall();
       state.current = [];
       for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      setWallTools(true);
       mountWallShells();
       updateVirtualWall();
       // 标签墙与主照片墙一样按天分组，用同一条年份拖动条快速跳转。
@@ -3433,6 +4061,7 @@
       buildWall();
       state.current = [];
       for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      setWallTools(true);
       mountWallShells();
       updateVirtualWall();
       if (railOn) buildRail();
@@ -3444,7 +4073,9 @@
       renderDirPanel();
       const node = dirNode(state.dirPath);
       const list = dirItems();
-      counter.textContent = node ? t("{0} photos", list.length.toLocaleString()) : '';
+      counter.textContent = !node ? ''
+        : (state.dirPath || list.length ? t("{0} photos", list.length.toLocaleString())
+          : t("{0} folders", (node.dirs?.size || 0).toLocaleString()));
       $('#dirWallHead').classList.toggle('hidden', !list.length);
       $('#dirWallTitle').textContent = state.dirPath ? state.dirPath.split('/').pop() : t("Root");
       $('#dirWallCount').textContent = t("{0} photos", list.length.toLocaleString());
@@ -3465,6 +4096,7 @@
       buildWall();
       state.current = [];
       for (const g of state.wall.groups) for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
+      setWallTools(true);
       mountWallShells();
       updateVirtualWall();
       if (railOn) buildRail();
@@ -3517,6 +4149,7 @@
     for (const g of state.wall.groups) {
       for (const row of g.rows) for (const tile of row) state.current.push(tile.it.id);
     }
+    setWallTools(true);
     mountWallShells();
     updateVirtualWall();
     if (railOn) buildRail();
@@ -3594,6 +4227,30 @@
     return nb.localeCompare(na, 'zh-CN');
   }
 
+  // 相册/文件夹共用的卡片内容：圆角封面 + 右下角半透明黑底数字 + 单行省略标题。
+  // 标题是否挂 title 提示由 applyCardTitleTips 在渲染后按实际溢出情况决定。
+  // titleHtml 可选，用于目录平铺时把「2009/」与最后一级「iphone」分色渲染。
+  function galleryCardBody(coverHtml, count, name, titleHtml) {
+    return `<div class="gallery-cover">${coverHtml}` +
+      `<span class="cnt-badge">${Number(count || 0).toLocaleString()}</span></div>` +
+      `<span class="card-title">${titleHtml || escapeHtml(name)}</span>`;
+  }
+  // 目录标题：始终显示从相片根目录起的相对路径（如 2009/iphone），不含磁盘绝对路径；最后一级白色加粗。
+  function dirTitleHtml(d) {
+    const path = d.path || d.name;
+    const slash = String(path).lastIndexOf('/');
+    if (slash < 0) return `<span class="card-leaf">${escapeHtml(path)}</span>`;
+    return `<span class="card-path">${escapeHtml(path.slice(0, slash + 1))}</span>` +
+      `<span class="card-leaf">${escapeHtml(path.slice(slash + 1))}</span>`;
+  }
+  function applyCardTitleTips(host) {
+    if (!host) return;
+    for (const el of host.querySelectorAll('.card-title')) {
+      if (el.scrollWidth > el.clientWidth + 1) el.title = el.textContent;
+      else el.removeAttribute('title');
+    }
+  }
+
   function renderAlbumGrid() {
     counter.textContent = t("{0} albums", state.albums.length - 1);
     stage.innerHTML = '';
@@ -3611,18 +4268,23 @@
     }
     for (const a of state.albums.slice(1).sort(cmpAlbumNewest)) {
       const card = document.createElement('div');
-      card.className = 'album-card';
+      card.className = 'album-card gallery-card';
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
+      card.setAttribute('aria-label', `${a.name}, ${t("{0} photos", a.count)}`);
       const cover = coverURL(a.name, a.coverId);
       const coverHtml = cover
         ? `<img class="cover" loading="lazy" src="${cover}" alt="">`
         : `<div class="cover empty-cover"><svg><use href="#i-image"/></svg><span>${t('Empty album')}</span></div>`;
-      card.innerHTML =
-        coverHtml +
-        `<div class="info"><h3>${escapeHtml(a.name)}</h3><span>${t("{0} photos", a.count)}</span></div>`;
+      card.innerHTML = galleryCardBody(coverHtml, a.count, a.name);
       card.addEventListener('click', () => enterAlbum(a));
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enterAlbum(a); }
+      });
       grid.appendChild(card);
     }
     stage.appendChild(grid);
+    applyCardTitleTips(grid);
     state.current = [];
   }
 
@@ -3745,17 +4407,17 @@
     return out;
   }
 
-  // 目录卡片：收起态和平铺态共用同一套封面 + 数量 + 名称/相对路径。
+  // 目录卡片：与相册页完全复用同一套轻玻璃卡片（封面 + 右下角数字 + 单行标题）。
+  // 无论层级态还是平铺态，标题都显示从相片根目录起的完整相对路径（2009/iphone）。
   function dirCard(d) {
     const coverHtml = d.coverId != null
       ? `<img class="cover" loading="lazy" src="${thumbURL(d.coverId)}" alt="">`
       : `<div class="cover empty-cover"><svg><use href="#i-folder"/></svg>` +
         `<span>${t('Empty folder')}</span></div>`;
-    return `<button type="button" class="dir-card" data-path="${escapeHtml(d.path)}">` +
-      coverHtml +
-      `<span class="cnt">${d.count.toLocaleString()}</span>` +
-      `<span class="meta"><span class="nm">${escapeHtml(d.name)}</span>` +
-      `<span class="pt">/${escapeHtml(d.path)}</span></span></button>`;
+    const label = d.path || d.name;
+    return `<button type="button" class="dir-card gallery-card" data-path="${escapeHtml(d.path)}" ` +
+      `aria-label="${escapeHtml(label)}, ${t("{0} photos", d.count)}">` +
+      galleryCardBody(coverHtml, d.count, label, dirTitleHtml(d)) + `</button>`;
   }
 
   function createDirCard() {
@@ -3827,6 +4489,7 @@
     const host = state.dirFlat ? flat : grid;
     host.innerHTML = list.length ? list.map(dirCard).join('') : `<div class="dir-empty">${t("No subfolders here")}</div>`;
     if (state.admin) host.prepend(createDirCard());
+    applyCardTitleTips(host);
   }
 
   function openDir(path) {
@@ -3886,8 +4549,8 @@
     if (!state.tags.length) {
       grid.innerHTML = '<div class="tag-empty">' +
         '<span class="tag-empty-ico"><svg><use href="#i-tag"/></svg></span>' +
-        `<span class="tag-empty-text" title="${t("No classification results yet. First select AI Image Classification in the Album Import Tool and run it, then come back here to see the tag photo wall.")}">` +
-        `${t("No classification results yet. First select AI Image Classification in the Album Import Tool and run it, then come back here to see the tag photo wall.")}</span>` +
+        `<span class="tag-empty-text" title="${t("No classification results yet. First select AI Image Classification in the Album Generator Tool and run it, then come back here to see the tag photo wall.")}">` +
+        `${t("No classification results yet. First select AI Image Classification in the Album Generator Tool and run it, then come back here to see the tag photo wall.")}</span>` +
         `<button type="button" class="tag-empty-btn" data-tag-action="classify">${t("Run classification ->")}</button></div>`;
       $('#tagWallHead').classList.add('hidden');
       return;
@@ -3915,7 +4578,7 @@
     switchView(view);
   }
 
-  // 空态里的「去运行分类」：直达导入工具的 AI 分类模式，沿用原来的管理密码校验。
+  // 空态里的「去运行分类」：直达生成工具的 AI 分类模式，沿用原来的管理密码校验。
   function gotoClassify() {
     const tab = $('#importTab');
     if (!tab || tab.classList.contains('disabled')) return;
@@ -4046,7 +4709,7 @@
     }
     let lastLabel = -99;
     for (const [yr, y] of years) {
-      const ry = toRail(y);
+      const ry = Math.max(14, Math.min(H - 14, toRail(y)));
       const b = document.createElement('button');
       b.type = 'button';
       b.dataset.year = yr;
@@ -4133,7 +4796,8 @@
   // ---------- 地图：MapLibre 离线街道底图 + 照片点位聚合 ----------
   // 底图读本地单文件存档 site/map.pmtiles（Esri 街道图，z1–6），由 pmtiles.js 提供瓦片；
   // 服务端必须支持 HTTP Range。pmtiles.js 缺失时退回 /maps/{z}/{x}/{y}.jpg 目录（兼容旧部署）。
-  // 照片仍用 DOM 圆圈叠加，只显示张数不显示缩略图；坐标改用 map.project() 投影——
+  // 照片用 DOM 圆圈叠加：随机取 1–4 张现成缩略图前端拼成圆形拼贴，右上角挂张数角标；
+  // 坐标改用 map.project() 投影——
   // 加拿大高纬度用旧的线性经纬度映射会和底图严重错位，必须走墨卡托投影。
   const MAP_MAX_Z = 6;  // 瓦片下到 z6，地图最大级别统一引用此值（勿散落写死）
   let mapBase = null;   // MapLibre 实例（只创建一次）
@@ -4188,7 +4852,21 @@
       pitchWithRotate: false
     });
     // 点击命中：圆圈是纯视觉层不拦截指针，交回 MapLibre 判断点到哪个格
+    // 优先级：右上角数字角标 → 该区域全部照片墙；圆圈内某张拼贴图 → 灯箱打开该张
     mapBase.on('click', (e) => {
+      for (let i = mapCells.length - 1; i >= 0; i--) {
+        const c = mapCells[i];
+        if (c.el.style.display === 'none' || !c.badgeEl) continue;
+        const size = parseFloat(c.el.style.width);
+        const bw = c.badgeEl.offsetWidth, bh = c.badgeEl.offsetHeight;
+        const pad = 2;  // 只覆盖角标本身，避免抢走右上格照片的点击
+        const x1 = c.x + size / 2 + 5 - bw - pad, x2 = c.x + size / 2 + 5 + pad;
+        const y1 = c.y - size / 2 - 5 - pad, y2 = c.y - size / 2 - 5 + bh + pad;
+        if (e.point.x >= x1 && e.point.x <= x2 && e.point.y >= y1 && e.point.y <= y2) {
+          enterMapCellWall(c);
+          return;
+        }
+      }
       let best = null, bestD = Infinity;
       for (const c of mapCells) {
         if (c.el.style.display === 'none') continue;
@@ -4196,7 +4874,7 @@
         const r = parseFloat(c.el.style.width) / 2 + 4;
         if (d <= r && d < bestD) { best = c; bestD = d; }
       }
-      if (best) showCell(best.ids);
+      if (best) showCell(best, mosaicHitId(best, e.point));
     });
     // 平移只改位置；缩放跨档才重建聚合格（否则会闪）
     mapBase.on('move', positionCells);
@@ -4226,19 +4904,59 @@
     mapCells = [];
     for (const c of cells.values()) {
       c.lat /= c.n; c.lon /= c.n;
-      const size = Math.max(26, Math.min(84, 20 + Math.log2(c.n + 1) * 10));
+      const size = Math.max(30, Math.min(56, 26 + Math.log2(c.n + 1) * 3.6));
       const el = document.createElement('div');
       el.className = 'map-cell';
       el.style.width = size + 'px';
       el.style.height = size + 'px';
-      el.style.background = 'hsl(205 75% 55%)';   // 统一蓝色，数量只影响圆圈大小
-      el.textContent = c.n;   // 一律显示张数，不再往地图里加载缩略图
+      // 随机取 1–4 张现成缩略图在前端拼贴，不新增任何缩略图文件
+      const mosaic = mapMosaicHtml(c.ids);
+      el.innerHTML = mosaic.html + `<span class="map-cnt">${c.n}</span>`;
       el.title = t("{0} photos - {1}, {2}", c.n, c.lat.toFixed(3), c.lon.toFixed(3));
       canvas.appendChild(el);
       c.el = el;
+      c.badgeEl = el.querySelector('.map-cnt');
+      c.mosaicIds = mosaic.ids;   // 与 <img> 顺序一一对应，供点图命中具体照片
       mapCells.push(c);
     }
     positionCells();
+  }
+
+  // 随机取 1–4 张有现成缩略图的照片；CSS grid 裁成圆形拼贴，零后端改动。
+  // 返回 {html, ids}，ids 顺序即拼贴格子顺序，以便点击时精确打开被点的那张。
+  function mapMosaicHtml(ids, max = 4) {
+    const pool = ids.slice();
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const picked = [];
+    for (const id of pool) {
+      const u = thumbURL(id);
+      if (u) picked.push({ id, u });
+      if (picked.length >= max) break;
+    }
+    if (!picked.length) return { html: '', ids: [] };
+    return {
+      ids: picked.map((p) => p.id),
+      html: `<div class="map-mosaic m${picked.length}">` +
+        picked.map((p) => `<img loading="lazy" decoding="async" src="${escapeHtml(p.u)}" alt="">`).join('') +
+        `</div>`
+    };
+  }
+
+  // 按点击落点反推点到拼贴里的哪张（与 .map-mosaic.m1/m2/m3/m4 的 grid 布局一致）
+  function mosaicHitId(c, p) {
+    const ids = c.mosaicIds || [];
+    if (!ids.length) return null;
+    const size = parseFloat(c.el.style.width) || 50;
+    const u = (p.x - c.x) / size + 0.5;
+    const v = (p.y - c.y) / size + 0.5;
+    let idx = 0;
+    if (ids.length === 2) idx = u >= 0.5 ? 1 : 0;
+    else if (ids.length === 3) idx = u < 0.5 ? 0 : (v < 0.5 ? 1 : 2);
+    else if (ids.length >= 4) idx = (v < 0.5 ? 0 : 2) + (u < 0.5 ? 0 : 1);
+    return ids[idx] || null;
   }
 
   function positionCells() {
@@ -4276,9 +4994,44 @@
     });
   }
 
-  function showCell(ids) {
-    state.current = ids;
-    openLightbox(ids[0]);
+  function mapCellLabel(c) {
+    // 标题取该聚合格里出现最多的地名，退化到中心坐标，让「该区域全部照片」更像地区页
+    const names = new Map();
+    const unknown = t('Unknown region');
+    for (const id of c.ids) {
+      const it = state.byId?.get(id);
+      if (!it) continue;
+      const name = regionInfo(it).name;
+      if (name && name !== unknown) names.set(name, (names.get(name) || 0) + 1);
+    }
+    let label = '', top = 0;
+    for (const [name, n] of names) if (n > top) { top = n; label = name; }
+    return label || `${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}`;
+  }
+  // 点圆圈内某张拼贴图 → 灯箱打开该张；state.current 仍是整格 ids，←/→ 可继续翻
+  function showCell(c, startId) {
+    state.lbFromMap = { ids: c.ids.slice(), label: mapCellLabel(c) };
+    state.current = c.ids;
+    openLightbox(startId && c.ids.includes(startId) ? startId : c.ids[0]);
+  }
+  // 点右上角数字角标 → 直接进入该区域全部照片墙（复用现有虚拟照片墙 + 返回地图）
+  function enterMapCellWall(c) {
+    state.lbFromMap = { ids: c.ids.slice(), label: mapCellLabel(c) };
+    openMapCellWall();
+  }
+  // 从灯箱或数字角标进入「该区域全部照片」：复用现有虚拟照片墙，顶部带返回地图入口。
+  function openMapCellWall() {
+    const from = state.lbFromMap;
+    if (!from) return;
+    closeLB();
+    state.mapCellIds = new Set(from.ids);
+    state.mapCellTitle = from.label;
+    state.view = 'timeline';
+    setActiveTab('timeline');
+    state.query = '';
+    $('#search').value = '';
+    window.scrollTo(0, 0);
+    render();
   }
 
   // ---------- 灯箱 ----------
@@ -4311,8 +5064,19 @@
       v.src = url; v.controls = true; v.autoplay = true;
       media.appendChild(v);
     } else {
+      // 先用已缓存缩略图占位，原图加载完成后淡入，避免切图瞬间空白
+      const tu = thumbURL(id);
+      let ph = null;
+      if (tu) {
+        ph = document.createElement('div');
+        ph.className = 'lb-ph';
+        ph.style.backgroundImage = 'url("' + tu.replace(/"/g, '%22') + '")';
+        media.appendChild(ph);
+      }
       const img = document.createElement('img');
       img.src = url; img.alt = it.name;
+      img.addEventListener('load', () => { img.classList.add('loaded'); ph?.remove(); }, { once: true });
+      img.addEventListener('error', () => ph?.remove(), { once: true });
       media.appendChild(img);
       if (it.isLive && it.liveVideo) {
         // 动态图：默认静态大图，点按钮切换到动态视频
@@ -4332,6 +5096,12 @@
     }
     // 左上角只留序号；文件名放到底部信息行下面单独一行（信息面板打开时 meta 隐藏，面板里本来就有文件名）。
     $('#lbTitle').textContent = `${lbIndex + 1} / ${state.current.length}`;
+    const mapBtn = $('#lbMapAll');
+    mapBtn.classList.toggle('hidden', !state.lbFromMap);
+    if (state.lbFromMap) {
+      mapBtn.dataset.count = String(state.lbFromMap.ids.length);
+      mapBtn.querySelector('span').textContent = t('View all {0} photos in this area', state.lbFromMap.ids.length);
+    }
     $('#lbDownload').href = url;
     $('#lbDownload').download = it.name;
     syncLbFav(it.src);
@@ -4648,6 +5418,8 @@
   }
   function closeLB() {
     lightbox.classList.add('hidden');
+    state.lbFromMap = null;
+    $('#lbMapAll').classList.add('hidden');
     document.body.classList.remove('lb-open');  // 解锁背景滚动
     resetZoom();
     const v = $('#lbMedia video'); if (v) v.pause();
@@ -4756,7 +5528,7 @@
   });
   syncThemeToggle();
 
-  // 相册导入工具事件
+  // 相册生成工具事件
   $('#impStart').addEventListener('click', startImport);
   $('#impStop').addEventListener('click', stopImport);
   $('#impMode').addEventListener('change', () => {
@@ -4776,6 +5548,18 @@
   $('#cmpTarget').addEventListener('input', syncTargetHint);
   $('#cmpStart').addEventListener('click', startTranscode);
   $('#cmpStop').addEventListener('click', stopTranscode);
+  $('#cmpBackupEntry').addEventListener('click', openBackupPanel);
+  $('#bkBack').addEventListener('click', closeBackupPanel);
+  $('#bkBrowse').addEventListener('click', () => openDirModal('#bkSource'));
+  $('#bkScan').addEventListener('click', startBackupScan);
+  $('#bkCancel').addEventListener('click', stopBackupScan);
+  $('#bkMoveConfirm').addEventListener('click', confirmBackupMove);
+  $('#bkExport').addEventListener('click', exportBackup);
+  $('#bkSelectAll').addEventListener('change', (e) => {
+    document.querySelectorAll('.bk-move-chk:not(:disabled)').forEach((c) => { c.checked = e.target.checked; });
+    updateBkMoveButton();
+  });
+  $('#bkMoveRows').addEventListener('change', updateBkMoveButton);
   $('#cmpBrowse').addEventListener('click', () => openDirModal('#cmpSource'));
   $('#cmpTargetBrowse').addEventListener('click', () => openDirModal('#cmpTarget'));
   $('#dirCancel').addEventListener('click', () => $('#dirModal').classList.add('hidden'));
@@ -4884,7 +5668,7 @@
   // 目录页事件：面包屑与卡片都用 data-path 导航；回到目录按钮秒回顶部。
   $('#dirCrumb').addEventListener('click', (e) => {
     const cb = e.target.closest('.cb');
-    if (cb && !cb.classList.contains('cur')) openDir(cb.dataset.path);
+    if (cb) openDir(cb.dataset.path);
   });
   $('#dirGrid').addEventListener('click', (e) => {
     const card = e.target.closest('.dir-card');
@@ -4903,7 +5687,7 @@
   // 管理模式事件
   $('#adminBtn').addEventListener('click', showAdminModal);
   $('#adminCancel').addEventListener('click', () => $('#adminModal').classList.add('hidden'));
-  $('.modal-backdrop').addEventListener('click', () => $('#adminModal').classList.add('hidden'));
+  $('#adminModal .modal-backdrop').addEventListener('click', () => $('#adminModal').classList.add('hidden'));
   $('#adminSubmit').addEventListener('click', doLogin);
   $('#adminPwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
   $('#selClear').addEventListener('click', clearSelection);
@@ -4913,23 +5697,41 @@
   $('#albumMoreBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleAlbumMore(); });
   $('#uploadBtn').addEventListener('click', () => { closeAlbumMore(); openUploadModal(); });
   $('#uploadCancel').addEventListener('click', () => $('#uploadModal').classList.add('hidden'));
+  $('#uploadModal .modal-backdrop').addEventListener('click', () => $('#uploadModal').classList.add('hidden'));
   $('#uploadPickFiles').addEventListener('click', () => { $('#uploadModal').classList.add('hidden'); $('#uploadFiles').click(); });
   $('#uploadPickFolder').addEventListener('click', () => { $('#uploadModal').classList.add('hidden'); $('#uploadFolder').click(); });
   $('#uploadFiles').addEventListener('change', (e) => { handleUploadSelection(e.target.files, false); e.target.value = ''; });
   $('#uploadFolder').addEventListener('change', (e) => { handleUploadSelection(e.target.files, true); e.target.value = ''; });
-  $('#uploadHudRing').addEventListener('click', () => {
-    const det = $('#uploadHudDetail');
+  $('#taskHudRing').addEventListener('click', () => {
+    const det = $('#taskHudDetail');
     det.classList.toggle('hidden');
-    $('#uploadHud').classList.toggle('expanded', !det.classList.contains('hidden'));
+    $('#taskHud').classList.toggle('expanded', !det.classList.contains('hidden'));
+    if (hudRuntime.model) renderTaskHud(hudRuntime.model);
   });
-  $('#uploadHudClose').addEventListener('click', () => {
-    clearTimeout(uploadHideTimer);
-    $('#uploadHud').classList.add('hidden');
+  $('#taskHudClose').addEventListener('click', () => {
+    clearTimeout(hudRuntime.hideTimer);
+    hudRuntime.dismissed = true;
+    $('#taskHud').classList.add('hidden');
+    $('#taskHudReopen').classList.remove('hidden');
+    if (hudRuntime.model) renderTaskHud(hudRuntime.model);
+  });
+  $('#taskHudReopen').addEventListener('click', () => {
+    hudRuntime.dismissed = false;
+    clearTimeout(hudRuntime.hideTimer);
+    $('#taskHudReopen').classList.add('hidden');
+    if (hudRuntime.model) renderTaskHud(hudRuntime.model);
+    else restoreHud();
+  });
+  $('#taskHudStop').addEventListener('click', () => {
+    if (hudRuntime.model?.task === 'transcode') stopTranscode();
+    else if (hudRuntime.model?.task === 'backup') stopBackupScan();
+    else stopImport();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && uploadPoll) pollUploadStatus();
+    if (document.hidden) { stopHudPoll(); return; }
+    if (hudRuntime.task) startHudPoll(hudRuntime.task, hudRuntime.started);
   });
-  restoreUploadHud();
+  restoreHud();
   $('#albumBackBtn').addEventListener('click', () => { closeAlbumMore(); backToAlbums(); });
   $('#albumSelectAllBtn').addEventListener('click', () => { closeAlbumMore(); selectAllCurrent(); });
   $('#dirSelectAllBtn').addEventListener('click', () => { closeAlbumMore(); selectAllCurrent(); });
@@ -4952,9 +5754,12 @@
   $('#selPurge').addEventListener('click', doPurge);
   $('#search').addEventListener('input', (e) => {
     state.query = e.target.value;
-    render();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchTimer = null; render(); }, 120);
   });
   $('#lbClose').addEventListener('click', closeLB);
+  $('#lbMapAll').addEventListener('click', openMapCellWall);
+  $('#mapCellBack').addEventListener('click', () => switchView('map'));
   $('.lb-backdrop').addEventListener('click', closeLB);
   $('#lbPrev').addEventListener('click', () => navLB(-1));
   $('#lbNext').addEventListener('click', () => navLB(1));
@@ -5010,6 +5815,58 @@
     else if (e.key === 'ArrowRight') navLB(1);
     else if (e.key === 'i' || e.key === 'I') setInfoOpen(!infoState.open);
   });
+  // ---------- 统一弹窗键盘与焦点行为 ----------
+  // 各弹窗已有自己的遮罩关闭 / askConfirm Promise 收尾，这里通过触发其遮罩点击来关闭，
+  // 避免绕过局部 close()；同时补齐 Escape、Tab 焦点陷阱与关闭后焦点还原。
+  function activeModal() { return document.querySelector('.modal:not(.hidden)'); }
+  function closeActiveModal() {
+    const m = activeModal();
+    if (!m) return;
+    const bd = m.querySelector('.modal-backdrop');
+    if (bd) bd.click();
+    if (activeModal() === m) m.classList.add('hidden');
+  }
+  // 遮罩点击兜底：先让各弹窗自己的 close() 收尾（如 askConfirm 的 Promise），仍未关闭则统一隐藏
+  document.addEventListener('click', (e) => {
+    const bd = e.target.closest('.modal-backdrop');
+    if (!bd) return;
+    const m = bd.closest('.modal');
+    if (m && !m.classList.contains('hidden')) m.classList.add('hidden');
+  });
+  const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+  document.addEventListener('keydown', (e) => {
+    const m = activeModal();
+    if (!m) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeActiveModal();
+      return;
+    }
+    if (e.key !== 'Tab') return;
+    const nodes = [...m.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+    if (!nodes.length) return;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    else if (!m.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  });
+  let modalReturnFocus = null;
+  const modalObserver = new MutationObserver((records) => {
+    for (const r of records) {
+      const m = r.target;
+      const wasOpen = r.oldValue != null && !r.oldValue.split(/\s+/).includes('hidden');
+      const isOpen = !m.classList.contains('hidden');
+      if (isOpen && !wasOpen && !modalReturnFocus) modalReturnFocus = document.activeElement;
+      else if (!isOpen && wasOpen && modalReturnFocus && !activeModal()) {
+        const el = modalReturnFocus;
+        modalReturnFocus = null;
+        if (el && el.isConnected && typeof el.focus === 'function') el.focus();
+      }
+    }
+  });
+  document.querySelectorAll('.modal').forEach((m) =>
+    modalObserver.observe(m, { attributes: true, attributeFilter: ['class'], attributeOldValue: true }));
+
   let resizeTimer;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
@@ -5020,6 +5877,7 @@
       if (!state.lastWidth || Math.abs(width - state.lastWidth) > Math.max(6, state.lastWidth * 0.01)) {
         render();
       } else if (state.rail) {
+        syncTopbarHeight();
         buildRail();   // 只有窗口高度变化：重算轨道长度与刻度位置
       }
     }, 200);

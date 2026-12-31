@@ -77,7 +77,7 @@ media_transcode.py —— 媒体批量压缩/对比/清理（全套命令 + sele
     --mode list|all      覆盖列表/全量选择（脚本化用）
     --list-file PATH     指定列表文件（默认 <src>/selected_list.txt）
     --config PATH        tools.json 路径（默认脚本同目录）
-    --bin PATH           额外 exe 查找目录，可多次；默认也会找程序目录同级的 media-transcode-main/bin
+    --bin PATH           额外 exe 查找目录，可多次；默认只用脚本同目录 bin/ 与 PATH
     --overwrite          不跳过已存在且非空的产物
     --show-details       打印每条实际执行的命令
     --dry-run            只列任务和命令，不执行
@@ -136,7 +136,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import blake3_sample as b3  # noqa: E402  统一原图采样指纹
 import te_metadata as tmd  # noqa: E402  转码产物的 TimeEcho 标记（图片 XMP / 视频 metadata）
-DEFAULT_BIN = HERE.parent / "media-transcode-main" / "bin"
 DEFAULT_LIST_NAME = "selected_list.txt"
 LOG_DIR = HERE / "logs"
 COMMANDS = ("zip", "all", "img", "video", "qsv", "filter", "comp", "clean",
@@ -2822,7 +2821,7 @@ def cmd_compress(opts: argparse.Namespace, cfg: Config) -> int:
     missing = cfg.missing_tools()
     if missing:
         print(f"[警告] 以下工具没找到（对应格式会被跳过）：{', '.join(missing)}")
-        print(f"        可用 --bin 指定目录，例如 --bin \"{DEFAULT_BIN}\"")
+        print("        请确认脚本同目录 bin/ 中的工具齐全，或用 --bin 指定目录")
     print("-" * 70)
 
     vsfx = video_product_suffixes(
@@ -3658,7 +3657,7 @@ def cmd_genlist(opts: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="媒体批量压缩/对比/清理（media-transcode-main 的 Python 实现）",
+        description="媒体批量压缩/对比/清理（TimeEcho 内置工具）",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=COMMANDS,
                    help="zip/all/img/video/qsv/filter/comp/clean/check/genlist")
@@ -3676,7 +3675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", type=Path, default=HERE / "tools.json")
     p.add_argument("--bin", action="append", default=None, help="额外 exe 目录，可多次")
     p.add_argument("--no-default-bin", action="store_true",
-                   help="不回退到程序目录同级的 media-transcode-main/bin（强制只用随包 bin/PATH）")
+                   help="兼容旧参数（现在默认就只用随包 bin/ 与 PATH）")
     p.add_argument("--check-tools", action="store_true",
                    help="只体检：打印 exe 搜索目录和每个工具/资源的解析结果，然后退出")
     p.add_argument("--plain", action="store_true",
@@ -3767,17 +3766,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if opts.command == "genlist":
         return cmd_genlist(opts)
 
-    # 查找顺序：脚本目录\bin → 脚本目录本身 → --bin 指定 → 原工具 bin → PATH
+    # 查找顺序：脚本目录\bin → 脚本目录本身 → --bin 指定 → PATH
     # 所以「把 exe 复制到脚本旁边」和「复制整个 bin 子目录」两种方式都能用
     global _child_bin_dirs
     bin_dirs: List[Path] = [HERE / "bin", HERE]
     if opts.bin:
         bin_dirs += [Path(x) for x in opts.bin]
-    # 只要随包带了 bin 子目录，就视为自包含：不再偷偷回退到同级的旧安装，
-    # 避免拷到别的电脑后混用两套版本。没带 bin 才用 DEFAULT_BIN 兜底。
-    if (not opts.no_default_bin and not (HERE / "bin").is_dir()
-            and DEFAULT_BIN.is_dir()):
-        bin_dirs.append(DEFAULT_BIN)
+    # 自包含：只使用随包 bin/、脚本目录与 --bin 指定的目录（以及 PATH），
+    # 绝不引用程序目录之外的其它本地安装。
     _child_bin_dirs = [d for d in bin_dirs if d.is_dir()]
 
     try:

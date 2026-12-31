@@ -2,8 +2,7 @@
 # -*- coding: utf-8 -*-
 """Offline GPS -> bilingual place names for TimeEcho.
 
-Ported from D:/auto-album/geocoder.py so the two projects use the same
-rules: GeoNames cities15000 + admin1 + countryInfo, 2-degree index cells,
+Offline rules using GeoNames cities15000 + admin1 + countryInfo, 2-degree index cells,
 15 km same-city priority, 200 km hard limit, and manual box overrides /
 aliases from geo_data/location_rules.json.
 

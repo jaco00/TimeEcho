@@ -187,19 +187,12 @@ def main() -> int:
         if "threshold" in t:
             per_tag_threshold[str(t["id"])] = float(t["threshold"])
 
-    # 模型目录：显式 > 相册 models > ImageClassifier 恢复出的 models
-    if args.model_dir:
-        model_dir = Path(args.model_dir)
-    else:
-        candidates = [
-            HERE / "models" / "siglip2-b16",
-            HERE.parent / "ImageClassifier" / "models" / "siglip2-b16",
-        ]
-        model_dir = next((c for c in candidates if (c / "meta.json").is_file()), candidates[0])
+    # 模型目录：显式 > 程序目录 models/siglip2-b16（由 download_model.py 下载）
+    model_dir = Path(args.model_dir) if args.model_dir else HERE / "models" / "siglip2-b16"
 
     if not (model_dir / "meta.json").is_file():
-        msg = (f"模型不存在：{model_dir}。请先在程序目录同级的 ImageClassifier 恢复模型，"
-               f"或用 --model-dir 指定模型目录。")
+        msg = (f"模型不存在：{model_dir}。请在页面点击「下载模型」或运行 "
+               f"download_model.py，也可用 --model-dir 指定模型目录。")
         status("error", "模型缺失", message=msg, failed=1)
         print(f"[错误] {msg}", file=sys.stderr)
         return 3

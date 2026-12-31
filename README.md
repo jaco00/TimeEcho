@@ -289,6 +289,9 @@ OpenWrt / Debian·Ubuntu / Alpine / Fedora·Arch 都有一键安装脚本（统�
 **Q：换台机器能自动装依赖吗？**  
 Python 依赖只有 Pillow（13+）和 Rich，生成器启动时会检测并自动 `pip install`。外部工具（ffmpeg / ffprobe / avifenc / avifdec / magick）已随 Windows release 包一起分发，解压到 `bin/` 即可用，不需要额外下载；其余全是标准库，展示端只需 Python 3。若从源码仓库运行，需自行把上述工具放进 `bin/`（仓库不含二进制可执行文件），可用 `python build_release.py` 生成自带工具的安装包。
 
+**Q：AI 分类的 `.venv/` 和模型仓库里没有，怎么获得？**  
+不需要手工拷贝，两者都不入库、全部放在程序目录内：在管理页面「工具 → 运行环境」点「安装」会在 `TimeEcho/.venv/` 自动创建虚拟环境并安装分类依赖（numpy / Pillow / onnxruntime / tokenizers），点「下载」会把 SigLIP2 模型下载到 `TimeEcho/models/siglip2-b16/`（约 700 MB，可填 PyPI/镜像下载源，支持断点续传）。注意 `onnxruntime` 目前仅有 Python 3.10–3.13 的 wheel，如需使用 AI 分类请用该版本范围的 Python 启动服务；纯浏览/转码不受影响。
+
 **Q：缩略图什么时候重生成？**  
 完整重建只重建索引并重新解析 EXIF，**已有缩略图直接复用**，不会重画 6 万多张图；只有勾选「强制刷新缩略图」、改了缩略图配置（尺寸 / 质量 / dpr）、原图 mtime/尺寸变了或缩略图文件丢失时才会重新生成。平时用默认的增量导入即可，已处理的文件一律复用。
 
